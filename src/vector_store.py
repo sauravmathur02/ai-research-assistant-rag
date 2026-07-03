@@ -89,4 +89,4 @@ def get_stored_chunks_count():
     try:
         return get_collection().count()
     except Exception:
-        return 0
+        return 0
