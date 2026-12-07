@@ -1,181 +1,182 @@
+"""Tenant-scoped vector store on Postgres + pgvector.
+
+Every function takes ``user_id`` first and filters on it; there is no code path that reads
+chunks across tenants. Per-tenant corpora are small (quota-capped), so search is an exact
+cosine KNN over the tenant's rows (100% recall) served by the (user_id, source_name) index.
+"""
+
 import logging
-import os
-import chromadb
+import re
 
-logger = logging.getLogger("AI-Research-Assistant.VectorStore")
+from sqlalchemy import delete, func, select, text
 
-db_path = os.environ.get("CHROMA_DB_PATH", "./chroma_db")
-collection_name = os.environ.get("CHROMA_COLLECTION_NAME", "documents")
+from src.db import session_scope
+from src.models import Chunk, Document
 
-_clients: dict[str, chromadb.PersistentClient] = {}
-client = chromadb.PersistentClient(path=db_path)
-_clients[os.path.abspath(db_path)] = client
-
-
-def _get_db_path() -> str:
-    return os.environ.get("CHROMA_DB_PATH", db_path)
-
-
-def _get_collection_name() -> str:
-    return os.environ.get("CHROMA_COLLECTION_NAME", collection_name)
-
-
-def _get_client() -> chromadb.PersistentClient:
-    path = os.path.abspath(_get_db_path())
-    if path not in _clients:
-        _clients[path] = chromadb.PersistentClient(path=path)
-    return _clients[path]
-
-
-def get_collection():
-    """Return or create the configured ChromaDB collection with cosine space."""
-    return _get_client().get_or_create_collection(
-        name=_get_collection_name(),
-        metadata={"hnsw:space": "cosine"},
-    )
+logger = logging.getLogger("ara.vector_store")
 
 
 def get_distance_metric() -> str:
-    """Return the HNSW distance metric configured on the active collection."""
-    try:
-        meta = get_collection().metadata or {}
-        return str(meta.get("hnsw:space", "l2")).lower()
-    except Exception as exc:
-        logger.warning(f"Could not read collection distance metric: {exc}")
-        return "l2"
+    """All embeddings are compared with cosine distance (pgvector ``<=>``)."""
+    return "cosine"
 
 
-def store_chunks(chunks, embeddings, source_name, content_hash=None):
-    """Store document chunks and embeddings, replacing any prior entries for source_name."""
+def store_chunks(
+    user_id: str,
+    chunks: list[str],
+    embeddings: list[list[float]],
+    source_name: str,
+    content_hash: str | None = None,
+    file_type: str = "txt",
+    size_bytes: int = 0,
+) -> int:
+    """Insert or replace a document and its chunks atomically. Returns the document id."""
     if not chunks:
-        return
+        raise ValueError("No chunks to store.")
     if len(chunks) != len(embeddings):
         raise ValueError("chunks and embeddings must have the same length.")
 
-    coll = get_collection()
+    with session_scope() as s:
+        s.execute(delete(Document).where(Document.user_id == user_id, Document.source_name == source_name))
+        doc = Document(
+            user_id=user_id,
+            source_name=source_name,
+            file_type=file_type,
+            content_hash=content_hash,
+            chunk_count=len(chunks),
+            size_bytes=size_bytes,
+        )
+        s.add(doc)
+        s.flush()
+        s.add_all(
+            Chunk(
+                document_id=doc.id,
+                user_id=user_id,
+                source_name=source_name,
+                chunk_index=i,
+                content=chunk,
+                embedding=emb,
+            )
+            for i, (chunk, emb) in enumerate(zip(chunks, embeddings))
+        )
+        return doc.id
 
-    try:
-        coll.delete(where={"source": source_name})
-    except Exception as exc:
-        logger.warning(f"Failed deleting prior chunks for '{source_name}': {exc}")
 
-    ids = [f"{source_name}_chunk_{i}" for i in range(len(chunks))]
-    metadatas = []
-    for i in range(len(chunks)):
-        meta = {"source": source_name, "chunk_index": i}
-        if content_hash:
-            meta["content_hash"] = content_hash
-        metadatas.append(meta)
-
-    coll.add(
-        ids=ids,
-        documents=chunks,
-        embeddings=embeddings,
-        metadatas=metadatas,
-    )
-
-
-def find_document_by_hash(content_hash: str) -> str | None:
-    """Return the source filename of an existing document with the same content hash, if any."""
+def find_document_by_hash(user_id: str, content_hash: str) -> str | None:
     if not content_hash:
         return None
-    try:
-        coll = get_collection()
-        results = coll.get(where={"content_hash": content_hash}, include=["metadatas"])
-        metadatas = results.get("metadatas") or []
-        for meta in metadatas:
-            if meta and meta.get("source"):
-                return meta["source"]
-    except Exception as exc:
-        logger.warning(f"Duplicate hash lookup failed: {exc}")
-    return None
+    with session_scope() as s:
+        return s.scalar(
+            select(Document.source_name)
+            .where(Document.user_id == user_id, Document.content_hash == content_hash)
+            .limit(1)
+        )
 
 
-def search(query_embedding, k=5, targeted_docs=None):
-    """Query ChromaDB for top-k chunks, optionally filtered to targeted_docs."""
-    coll = get_collection()
-    targeted = targeted_docs or []
-
-    where_filter = None
-    if targeted:
-        if len(targeted) == 1:
-            where_filter = {"source": targeted[0]}
-        else:
-            where_filter = {"source": {"$in": targeted}}
-
-    try:
-        if where_filter:
-            available = len(coll.get(where=where_filter, include=[]).get("ids", []))
-        else:
-            available = coll.count()
-    except Exception as exc:
-        logger.warning(f"Failed counting collection records before search: {exc}")
-        available = 0
-
-    if available == 0:
-        return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
-
-    n_results = min(max(1, k), available)
-    return coll.query(
-        query_embeddings=[query_embedding],
-        n_results=n_results,
-        where=where_filter,
-    )
+def search(user_id: str, query_embedding: list[float], k: int = 5, targeted_docs: list[str] | None = None) -> list[dict]:
+    """Return the top-k chunks by cosine distance, optionally restricted to targeted_docs."""
+    distance = Chunk.embedding.cosine_distance(query_embedding).label("distance")
+    stmt = select(Chunk.source_name, Chunk.chunk_index, Chunk.content, distance).where(Chunk.user_id == user_id)
+    if targeted_docs:
+        stmt = stmt.where(Chunk.source_name.in_(targeted_docs))
+    stmt = stmt.order_by(distance).limit(max(1, k))
+    with session_scope() as s:
+        rows = s.execute(stmt).all()
+    return [
+        {"source": r.source_name, "chunk_index": r.chunk_index, "content": r.content, "distance": float(r.distance)}
+        for r in rows
+    ]
 
 
-def delete_document(source_name: str):
-    """Delete all indexed chunks belonging to source_name."""
-    try:
-        coll = get_collection()
-        coll.delete(where={"source": source_name})
-    except Exception as exc:
-        logger.warning(f"Failed deleting document '{source_name}': {exc}")
-
-
-def reset_collection():
-    """Delete the active ChromaDB collection."""
-    try:
-        _get_client().delete_collection(_get_collection_name())
-    except Exception as exc:
-        logger.warning(f"Failed resetting collection: {exc}")
-
-
-def get_uploaded_documents():
-    """Return sorted list of unique indexed document source names."""
-    try:
-        coll = get_collection()
-        results = coll.get(include=["metadatas"])
-        metadatas = results.get("metadatas", [])
-        if not metadatas:
-            return []
-        sources = {meta.get("source") for meta in metadatas if meta and meta.get("source")}
-        return sorted(list(sources))
-    except Exception as exc:
-        logger.warning(f"Failed listing uploaded documents: {exc}")
+def keyword_candidates(
+    user_id: str, terms: list[str], targeted_docs: list[str] | None = None, limit: int = 200
+) -> list[dict]:
+    """Full-text candidate retrieval (GIN-indexed tsvector) for keyword search mode."""
+    safe_terms = [t for t in (re.sub(r"[^\w]", "", term) for term in terms) if t]
+    if not safe_terms:
         return []
+    tsquery = func.to_tsquery("english", " | ".join(safe_terms))
+    rank = func.ts_rank(Chunk.tsv, tsquery).label("rank")
+    stmt = (
+        select(Chunk.source_name, Chunk.chunk_index, Chunk.content, rank)
+        .where(Chunk.user_id == user_id, Chunk.tsv.op("@@")(tsquery))
+        .order_by(rank.desc())
+        .limit(limit)
+    )
+    if targeted_docs:
+        stmt = stmt.where(Chunk.source_name.in_(targeted_docs))
+    with session_scope() as s:
+        rows = s.execute(stmt).all()
+    return [{"source": r.source_name, "chunk_index": r.chunk_index, "content": r.content, "rank": float(r.rank)} for r in rows]
 
 
-def get_document_chunk_counts() -> dict[str, int]:
-    """Return a mapping of source document name to indexed chunk count."""
-    try:
-        coll = get_collection()
-        results = coll.get(include=["metadatas"])
-        metadatas = results.get("metadatas", []) or []
-        counts: dict[str, int] = {}
-        for meta in metadatas:
-            if meta and meta.get("source"):
-                src = meta["source"]
-                counts[src] = counts.get(src, 0) + 1
-        return dict(sorted(counts.items()))
-    except Exception as exc:
-        logger.warning(f"Failed computing document chunk counts: {exc}")
-        return {}
+def delete_document(user_id: str, source_name: str) -> bool:
+    with session_scope() as s:
+        res = s.execute(delete(Document).where(Document.user_id == user_id, Document.source_name == source_name))
+        return (res.rowcount or 0) > 0
 
 
-def get_stored_chunks_count():
-    """Return total number of chunks stored in the active collection."""
-    try:
-        return get_collection().count()
-    except Exception as exc:
-        logger.warning(f"Failed counting stored chunks: {exc}")
-        return 0
+def reset_collection(user_id: str) -> None:
+    with session_scope() as s:
+        s.execute(delete(Document).where(Document.user_id == user_id))
+
+
+def get_uploaded_documents(user_id: str) -> list[str]:
+    with session_scope() as s:
+        return list(s.scalars(select(Document.source_name).where(Document.user_id == user_id).order_by(Document.source_name)))
+
+
+def list_document_records(user_id: str) -> list[dict]:
+    with session_scope() as s:
+        docs = s.scalars(select(Document).where(Document.user_id == user_id).order_by(Document.source_name)).all()
+        return [
+            {
+                "name": d.source_name,
+                "file_type": d.file_type,
+                "chunks": d.chunk_count,
+                "size_bytes": d.size_bytes,
+                "uploaded_at": d.uploaded_at.isoformat(),
+            }
+            for d in docs
+        ]
+
+
+def get_document_chunk_counts(user_id: str) -> dict[str, int]:
+    with session_scope() as s:
+        rows = s.execute(
+            select(Document.source_name, Document.chunk_count).where(Document.user_id == user_id).order_by(Document.source_name)
+        ).all()
+    return {r.source_name: int(r.chunk_count) for r in rows}
+
+
+def get_stored_chunks_count(user_id: str) -> int:
+    with session_scope() as s:
+        return int(s.scalar(select(func.count()).select_from(Chunk).where(Chunk.user_id == user_id)) or 0)
+
+
+def copy_documents(from_user_id: str, to_user_id: str) -> int:
+    """Clone a template workspace's documents and chunks (used to seed guest demo data)."""
+    with session_scope() as s:
+        docs = s.scalars(select(Document).where(Document.user_id == from_user_id)).all()
+        for d in docs:
+            new_doc = Document(
+                user_id=to_user_id,
+                source_name=d.source_name,
+                file_type=d.file_type,
+                content_hash=d.content_hash,
+                chunk_count=d.chunk_count,
+                size_bytes=d.size_bytes,
+            )
+            s.add(new_doc)
+            s.flush()
+            s.execute(
+                text(
+                    """
+                    INSERT INTO chunks (document_id, user_id, source_name, chunk_index, content, embedding)
+                    SELECT :new_doc, :to_user, source_name, chunk_index, content, embedding
+                    FROM chunks WHERE document_id = :old_doc
+                    """
+                ),
+                {"new_doc": new_doc.id, "to_user": to_user_id, "old_doc": d.id},
+            )
+        return len(docs)

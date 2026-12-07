@@ -2,17 +2,20 @@ import logging
 import os
 import re
 import time
-from src.embedding import create_embeddings
-from src.vector_store import search, get_uploaded_documents, get_distance_metric
+
+from src.config import get_settings
+from src.embedding import create_embeddings, rerank_scores
 from src.llm import (
-    generate_answer,
-    rephrase_query,
     analyze_query_routing,
     detect_comparison_intent,
+    generate_answer,
     has_comparison_keywords,
+    rephrase_query,
 )
+from src.observability import RETRIEVAL_LATENCY
+from src.vector_store import get_distance_metric, get_uploaded_documents, search
 
-logger = logging.getLogger("AI-Research-Assistant.RAG")
+logger = logging.getLogger("ara.rag")
 
 
 def compute_keyword_overlap(query: str, text: str) -> float:
@@ -87,69 +90,59 @@ def _distance_to_similarity(distance: float | None, metric: str) -> float:
 
 
 def retrieve_relevant_chunks(
+    user_id: str,
     standalone_question: str,
     targeted_docs: list[str] | None = None,
     comparison_mode: bool = False,
 ) -> tuple[list[dict], float]:
-    """Retrieve and hybrid-rerank relevant document chunks from ChromaDB."""
+    """Retrieve tenant chunks via pgvector, then hybrid-rerank (semantic + keyword [+ cross-encoder])."""
     targeted = targeted_docs or []
     start_retrieval = time.perf_counter()
     query_embedding = create_embeddings([standalone_question])[0]
     distance_metric = get_distance_metric()
-
-    retrieved_docs = []
-    retrieved_metadatas = []
-    retrieved_distances = []
-
     k_total = 20 if comparison_mode else 10
 
+    hits: list[dict] = []
     if len(targeted) > 1:
+        # Partitioned search guarantees every targeted document contributes candidates.
         k_per_doc = max(5 if comparison_mode else 3, k_total // len(targeted))
-        logger.info(f"Partitioned search active. Fetching {k_per_doc} chunks per targeted document: {targeted}")
-
         for doc in targeted:
             try:
-                res = search(query_embedding, k=k_per_doc, targeted_docs=[doc])
-                if res.get("documents") and res["documents"][0]:
-                    retrieved_docs.extend(res["documents"][0])
-                    retrieved_metadatas.extend(res["metadatas"][0])
-                    retrieved_distances.extend(res["distances"][0])
+                hits.extend(search(user_id, query_embedding, k=k_per_doc, targeted_docs=[doc]))
             except Exception as e:
-                logger.error(f"Error querying ChromaDB for document '{doc}': {e}")
+                logger.error("Vector search failed for document '%s': %s", doc, e)
     else:
-        results = search(query_embedding, k=k_total, targeted_docs=targeted)
-        retrieved_docs = results["documents"][0] if results.get("documents") else []
-        retrieved_metadatas = results["metadatas"][0] if results.get("metadatas") else []
-        retrieved_distances = results["distances"][0] if results.get("distances") else []
-
-    retrieval_time = time.perf_counter() - start_retrieval
+        hits = search(user_id, query_embedding, k=k_total, targeted_docs=targeted)
 
     candidates = []
     seen_chunk_keys = set()
-
-    for i, (doc, meta) in enumerate(zip(retrieved_docs, retrieved_metadatas)):
-        meta = meta or {}
-        source_name = meta.get("source", "Unknown Document")
-        chunk_idx = meta.get("chunk_index", 0)
-        chunk_key = (source_name, chunk_idx)
+    for hit in hits:
+        chunk_key = (hit["source"], hit["chunk_index"])
         if chunk_key in seen_chunk_keys:
             continue
         seen_chunk_keys.add(chunk_key)
-
-        distance = retrieved_distances[i] if i < len(retrieved_distances) else None
-        similarity = _distance_to_similarity(distance, distance_metric)
-        keyword_score = compute_keyword_overlap(standalone_question, doc)
-
+        similarity = _distance_to_similarity(hit.get("distance"), distance_metric)
+        keyword_score = compute_keyword_overlap(standalone_question, hit["content"])
         alpha = 0.4
-        combined_score = similarity * (1.0 - alpha) + keyword_score * alpha
-
         candidates.append({
-            "source": source_name,
-            "chunk_index": chunk_idx,
-            "content": doc,
+            "source": hit["source"],
+            "chunk_index": hit["chunk_index"],
+            "content": hit["content"],
             "similarity": int(similarity * 100),
-            "combined_score": combined_score,
+            "combined_score": similarity * (1.0 - alpha) + keyword_score * alpha,
         })
+
+    if get_settings().reranker_enabled and candidates:
+        try:
+            scores = rerank_scores(standalone_question, [c["content"] for c in candidates])
+            for cand, score in zip(candidates, scores):
+                cand["rerank_score"] = round(score, 4)
+                cand["combined_score"] = 0.7 * score + 0.3 * cand["combined_score"]
+        except Exception as e:
+            logger.warning("Cross-encoder rerank failed, keeping hybrid scores: %s", e)
+
+    retrieval_time = time.perf_counter() - start_retrieval
+    RETRIEVAL_LATENCY.labels(mode="rag").observe(retrieval_time)
 
     candidates.sort(key=lambda x: x["combined_score"], reverse=True)
     context_limit = 8 if comparison_mode else 5
@@ -157,14 +150,9 @@ def retrieve_relevant_chunks(
     if comparison_mode and targeted:
         top_candidates = []
         for doc_name in targeted:
-            best_cand = None
-            for cand in candidates:
-                if cand["source"] == doc_name:
-                    if best_cand is None or cand["combined_score"] > best_cand["combined_score"]:
-                        best_cand = cand
-            if best_cand:
-                top_candidates.append(best_cand)
-
+            best = max((c for c in candidates if c["source"] == doc_name), key=lambda c: c["combined_score"], default=None)
+            if best:
+                top_candidates.append(best)
         added_ids = {(c["source"], c["chunk_index"]) for c in top_candidates}
         for cand in candidates:
             if len(top_candidates) >= context_limit:
@@ -173,7 +161,6 @@ def retrieve_relevant_chunks(
             if cand_id not in added_ids:
                 top_candidates.append(cand)
                 added_ids.add(cand_id)
-
         top_candidates.sort(key=lambda x: x["combined_score"], reverse=True)
     else:
         top_candidates = candidates[:context_limit]
@@ -184,11 +171,11 @@ def retrieve_relevant_chunks(
             "chunk_index": cand["chunk_index"],
             "content": cand["content"],
             "similarity": cand["similarity"],
+            **({"rerank_score": cand["rerank_score"]} if "rerank_score" in cand else {}),
         }
         for cand in top_candidates
     ]
     return sources, retrieval_time
-
 
 def format_sources_context(sources: list[dict]) -> str:
     """Format source chunk dicts into numbered context segments for LLM prompting."""
@@ -223,11 +210,11 @@ def extract_cited_documents(answer: str) -> list[str]:
         return []
 
 
-def ask_question(question: str, chat_history=None, force_comparison: bool = False):
+def ask_question(user_id: str, question: str, chat_history=None, force_comparison: bool = False):
     """Run query rewriting, hybrid retrieval, reranking, and grounded answer generation."""
     history = chat_history or []
 
-    uploaded_docs = get_uploaded_documents()
+    uploaded_docs = get_uploaded_documents(user_id)
     if not uploaded_docs:
         empty_stats = {
             "chunks_per_doc": {},
@@ -273,6 +260,7 @@ def ask_question(question: str, chat_history=None, force_comparison: bool = Fals
         targeted_docs = uploaded_docs
 
     sources, retrieval_time = retrieve_relevant_chunks(
+        user_id,
         standalone_question,
         targeted_docs=targeted_docs,
         comparison_mode=comparison_mode,

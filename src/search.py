@@ -4,10 +4,11 @@ import time
 from ddgs import DDGS
 
 from src.embedding import create_embeddings
+from src.observability import RETRIEVAL_LATENCY
 from src.rag import _distance_to_similarity, compute_keyword_overlap
-from src.vector_store import get_collection, get_distance_metric, search
+from src.vector_store import get_distance_metric, keyword_candidates, search
 
-logger = logging.getLogger("AI-Research-Assistant.Search")
+logger = logging.getLogger("ara.search")
 
 _STOP_WORDS = {
     "what", "is", "are", "the", "a", "an", "and", "or", "in", "on", "at",
@@ -35,6 +36,7 @@ def _matched_terms(terms: list[str], content: str) -> list[str]:
 
 
 def search_knowledge_base(
+    user_id: str,
     query: str,
     mode: str = "hybrid",
     source_filter: list[str] | None = None,
@@ -59,18 +61,10 @@ def search_knowledge_base(
     candidates = []
 
     if normalized_mode == "keyword":
-        coll = get_collection()
-        where_filter = None
-        if targeted:
-            where_filter = {"source": targeted[0]} if len(targeted) == 1 else {"source": {"$in": targeted}}
-
-        raw = coll.get(where=where_filter, include=["documents", "metadatas"])
-        docs = raw.get("documents") or []
-        metas = raw.get("metadatas") or []
         q_low = clean_query.lower()
-
-        for doc, meta in zip(docs, metas):
-            meta = meta or {}
+        for hit in keyword_candidates(user_id, query_terms or [clean_query], targeted_docs=targeted):
+            doc = hit["content"]
+            meta = {"source": hit["source"], "chunk_index": hit["chunk_index"]}
             kw_score = compute_keyword_overlap(clean_query, doc)
             phrase_bonus = 0.25 if q_low in doc.lower() else 0.0
             score = min(1.0, kw_score + phrase_bonus)
@@ -96,14 +90,10 @@ def search_knowledge_base(
         query_embedding = create_embeddings([clean_query])[0]
         metric = get_distance_metric()
         fetch_k = max(top_k * 2, 20)
-        raw = search(query_embedding, k=fetch_k, targeted_docs=targeted)
-        docs = raw["documents"][0] if raw.get("documents") else []
-        metas = raw["metadatas"][0] if raw.get("metadatas") else []
-        dists = raw["distances"][0] if raw.get("distances") else []
-
-        for i, (doc, meta) in enumerate(zip(docs, metas)):
-            meta = meta or {}
-            dist = dists[i] if i < len(dists) else None
+        for hit in search(user_id, query_embedding, k=fetch_k, targeted_docs=targeted):
+            doc = hit["content"]
+            meta = {"source": hit["source"], "chunk_index": hit["chunk_index"]}
+            dist = hit.get("distance")
             sem_sim = _distance_to_similarity(dist, metric)
             kw_score = compute_keyword_overlap(clean_query, doc)
             combined = sem_sim if normalized_mode == "semantic" else (sem_sim * 0.6 + kw_score * 0.4)
@@ -125,6 +115,7 @@ def search_knowledge_base(
         results = candidates[:top_k]
 
     retrieval_time = time.perf_counter() - start
+    RETRIEVAL_LATENCY.labels(mode=normalized_mode).observe(retrieval_time)
     return {
         "results": results,
         "total": len(results),

@@ -1,322 +1,94 @@
-from contextlib import contextmanager
+"""Tenant-scoped persistence for chat sessions, messages, agent traces, datasets, and analytics."""
+
 from datetime import datetime, timezone
-import json
-import os
-from pathlib import Path
-import re
-import sqlite3
-import uuid
+
+from sqlalchemy import delete, func, select
+
+from src.db import session_scope
+from src.models import AgentRun, ChatSession, Dataset, Message, WorkspaceDatabase
+
+DEFAULT_SESSION_TITLE = "New Research Session"
 
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt else None
 
 
-def get_db_path() -> Path:
-    raw = os.environ.get("SQLITE_DB_PATH", "./data/assistant.db")
-    return Path(raw)
+def _session_dict(sess: ChatSession, message_count: int | None = None) -> dict:
+    out = {
+        "id": sess.id,
+        "title": sess.title,
+        "created_at": _iso(sess.created_at),
+        "updated_at": _iso(sess.updated_at),
+    }
+    if message_count is not None:
+        out["message_count"] = message_count
+    return out
 
 
-@contextmanager
-def get_connection(readonly: bool = False):
-    db_path = get_db_path()
-    if readonly:
-        if not db_path.exists():
-            init_db()
-        uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=10.0)
-    else:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), timeout=10.0)
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        if not readonly:
-            conn.commit()
-    except Exception:
-        if not readonly:
-            conn.rollback()
-        raise
-    finally:
-        conn.close()
+# --- Sessions -----------------------------------------------------------------------
+def create_session(user_id: str, title: str = DEFAULT_SESSION_TITLE) -> dict:
+    with session_scope() as s:
+        sess = ChatSession(user_id=user_id, title=(title.strip() or DEFAULT_SESSION_TITLE)[:120])
+        s.add(sess)
+        s.flush()
+        return _session_dict(sess, 0)
 
 
-def init_db() -> None:
-    """Create SQLite persistence tables if they do not exist."""
-    with get_connection() as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS documents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_name TEXT UNIQUE NOT NULL,
-                file_type TEXT NOT NULL,
-                content_hash TEXT,
-                chunk_count INTEGER NOT NULL DEFAULT 0,
-                size_bytes INTEGER NOT NULL DEFAULT 0,
-                uploaded_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS datasets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_name TEXT NOT NULL,
-                table_name TEXT UNIQUE NOT NULL,
-                row_count INTEGER NOT NULL DEFAULT 0,
-                columns_json TEXT NOT NULL,
-                uploaded_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                question TEXT NOT NULL,
-                answer TEXT NOT NULL,
-                standalone_query TEXT,
-                sources_json TEXT NOT NULL,
-                stats_json TEXT NOT NULL,
-                agent_trace_json TEXT NOT NULL,
-                plan_steps_json TEXT NOT NULL,
-                sql_result_json TEXT,
-                web_results_json TEXT,
-                retrieval_time REAL NOT NULL DEFAULT 0.0,
-                generation_time REAL NOT NULL DEFAULT 0.0,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS agent_runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                message_id INTEGER NOT NULL,
-                agent_name TEXT NOT NULL,
-                step_order INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                latency_ms REAL NOT NULL DEFAULT 0.0,
-                summary TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
-            );
-            """
-        )
+def list_sessions(user_id: str) -> list[dict]:
+    with session_scope() as s:
+        rows = s.execute(
+            select(ChatSession, func.count(Message.id))
+            .outerjoin(Message, Message.session_id == ChatSession.id)
+            .where(ChatSession.user_id == user_id)
+            .group_by(ChatSession.id)
+            .order_by(ChatSession.updated_at.desc())
+        ).all()
+        return [_session_dict(sess, int(cnt)) for sess, cnt in rows]
 
 
-def upsert_document(
-    source_name: str,
-    file_type: str,
-    content_hash: str | None,
-    chunk_count: int,
-    size_bytes: int = 0,
-) -> None:
-    init_db()
-    now = _utc_now()
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO documents (source_name, file_type, content_hash, chunk_count, size_bytes, uploaded_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(source_name) DO UPDATE SET
-                file_type = excluded.file_type,
-                content_hash = excluded.content_hash,
-                chunk_count = excluded.chunk_count,
-                size_bytes = excluded.size_bytes,
-                uploaded_at = excluded.uploaded_at
-            """,
-            (source_name, file_type, content_hash, chunk_count, size_bytes, now),
-        )
+def get_session(user_id: str, session_id: str) -> dict | None:
+    with session_scope() as s:
+        sess = s.scalar(select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user_id))
+        return _session_dict(sess) if sess else None
 
 
-def remove_document_record(source_name: str) -> None:
-    init_db()
-    with get_connection() as conn:
-        conn.execute("DELETE FROM documents WHERE source_name = ?", (source_name,))
+def delete_session(user_id: str, session_id: str) -> bool:
+    with session_scope() as s:
+        res = s.execute(delete(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user_id))
+        return (res.rowcount or 0) > 0
 
 
-def reconcile_chroma_documents(chunk_counts: dict[str, int]) -> None:
-    """Keep the SQLite documents registry aligned with ChromaDB."""
-    init_db()
-    now = _utc_now()
-    with get_connection() as conn:
-        existing_rows = conn.execute("SELECT source_name FROM documents").fetchall()
-        existing = {row["source_name"] for row in existing_rows}
-
-        for name in existing - set(chunk_counts.keys()):
-            conn.execute("DELETE FROM documents WHERE source_name = ?", (name,))
-
-        for name, count in chunk_counts.items():
-            ext = Path(name).suffix.lstrip(".").lower() or "txt"
-            if name in existing:
-                conn.execute(
-                    "UPDATE documents SET chunk_count = ? WHERE source_name = ?",
-                    (count, name),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO documents (source_name, file_type, content_hash, chunk_count, size_bytes, uploaded_at)
-                    VALUES (?, ?, NULL, ?, 0, ?)
-                    """,
-                    (name, ext, count, now),
-                )
+def _message_dict(m: Message) -> dict:
+    return {
+        "id": m.id,
+        "session_id": m.session_id,
+        "question": m.question,
+        "answer": m.answer,
+        "standalone_query": m.standalone_query,
+        "sources": m.sources or [],
+        "stats": m.stats or {},
+        "agent_trace": m.agent_trace or [],
+        "plan_steps": m.plan_steps or [],
+        "sql_result": m.sql_result,
+        "web_results": m.web_results or [],
+        "retrieval_time": m.retrieval_time,
+        "generation_time": m.generation_time,
+        "total_response_time": m.retrieval_time + m.generation_time,
+        "created_at": _iso(m.created_at),
+    }
 
 
-def list_document_records() -> list[dict]:
-    init_db()
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT source_name, file_type, chunk_count, size_bytes, uploaded_at FROM documents ORDER BY source_name"
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def register_dataset(source_name: str, table_name: str, row_count: int, columns: list[dict]) -> None:
-    init_db()
-    now = _utc_now()
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO datasets (source_name, table_name, row_count, columns_json, uploaded_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(table_name) DO UPDATE SET
-                source_name = excluded.source_name,
-                row_count = excluded.row_count,
-                columns_json = excluded.columns_json,
-                uploaded_at = excluded.uploaded_at
-            """,
-            (source_name, table_name, row_count, json.dumps(columns), now),
-        )
-
-
-def list_datasets() -> list[dict]:
-    init_db()
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT source_name, table_name, row_count, columns_json, uploaded_at FROM datasets ORDER BY uploaded_at DESC"
-        ).fetchall()
-    datasets = []
-    for r in rows:
-        datasets.append(
-            {
-                "source_name": r["source_name"],
-                "table_name": r["table_name"],
-                "row_count": r["row_count"],
-                "columns": json.loads(r["columns_json"] or "[]"),
-                "uploaded_at": r["uploaded_at"],
-            }
-        )
-    return datasets
-
-
-def delete_dataset(table_name: str) -> bool:
-    init_db()
-    if not re.fullmatch(r"ds_[a-z0-9_]+", table_name):
-        return False
-    with get_connection() as conn:
-        row = conn.execute("SELECT table_name FROM datasets WHERE table_name = ?", (table_name,)).fetchone()
-        if not row:
-            return False
-        conn.execute(f'DROP TABLE IF EXISTS "{table_name}"')
-        conn.execute("DELETE FROM datasets WHERE table_name = ?", (table_name,))
-    return True
-
-
-def clear_all_records() -> None:
-    init_db()
-    with get_connection() as conn:
-        rows = conn.execute("SELECT table_name FROM datasets").fetchall()
-        for r in rows:
-            tname = r["table_name"]
-            if re.fullmatch(r"ds_[a-z0-9_]+", tname):
-                conn.execute(f'DROP TABLE IF EXISTS "{tname}"')
-        conn.execute("DELETE FROM documents")
-        conn.execute("DELETE FROM datasets")
-        conn.execute("DELETE FROM sessions")
-
-
-def create_session(title: str = "New Research Session", session_id: str | None = None) -> dict:
-    init_db()
-    sid = session_id or uuid.uuid4().hex[:12]
-    now = _utc_now()
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO sessions (id, title, created_at, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(id) DO NOTHING
-            """,
-            (sid, title, now, now),
-        )
-        row = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
-    return dict(row)
-
-
-def list_sessions() -> list[dict]:
-    init_db()
-    with get_connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT s.id, s.title, s.created_at, s.updated_at, COUNT(m.id) AS message_count
-            FROM sessions s
-            LEFT JOIN messages m ON m.session_id = s.id
-            GROUP BY s.id
-            ORDER BY s.updated_at DESC
-            """
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def get_session(session_id: str) -> dict | None:
-    init_db()
-    with get_connection() as conn:
-        row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
-    return dict(row) if row else None
-
-
-def delete_session(session_id: str) -> bool:
-    init_db()
-    with get_connection() as conn:
-        cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        return cur.rowcount > 0
-
-
-def get_session_messages(session_id: str) -> list[dict]:
-    init_db()
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC",
-            (session_id,),
-        ).fetchall()
-    messages = []
-    for r in rows:
-        messages.append(
-            {
-                "id": r["id"],
-                "session_id": r["session_id"],
-                "question": r["question"],
-                "answer": r["answer"],
-                "standalone_query": r["standalone_query"],
-                "sources": json.loads(r["sources_json"] or "[]"),
-                "stats": json.loads(r["stats_json"] or "{}"),
-                "agent_trace": json.loads(r["agent_trace_json"] or "[]"),
-                "plan_steps": json.loads(r["plan_steps_json"] or "[]"),
-                "sql_result": json.loads(r["sql_result_json"]) if r["sql_result_json"] else None,
-                "web_results": json.loads(r["web_results_json"]) if r["web_results_json"] else [],
-                "retrieval_time": r["retrieval_time"],
-                "generation_time": r["generation_time"],
-                "total_response_time": r["retrieval_time"] + r["generation_time"],
-                "created_at": r["created_at"],
-            }
-        )
-    return messages
+def get_session_messages(user_id: str, session_id: str) -> list[dict]:
+    with session_scope() as s:
+        msgs = s.scalars(
+            select(Message).where(Message.session_id == session_id, Message.user_id == user_id).order_by(Message.id)
+        ).all()
+        return [_message_dict(m) for m in msgs]
 
 
 def save_chat_turn(
+    user_id: str,
     session_id: str,
     question: str,
     answer: str,
@@ -329,118 +101,173 @@ def save_chat_turn(
     web_results: list[dict] | None = None,
     retrieval_time: float = 0.0,
     generation_time: float = 0.0,
-) -> int:
-    init_db()
-    now = _utc_now()
+) -> int | None:
+    """Persist a Q&A turn. Returns None if session_id belongs to another tenant."""
+    now = datetime.now(timezone.utc)
     trace = agent_trace or []
-    with get_connection() as conn:
-        sess = conn.execute("SELECT title FROM sessions WHERE id = ?", (session_id,)).fetchone()
-        if not sess:
-            title = question.strip()[:48] or "New Research Session"
-            conn.execute(
-                "INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (session_id, title, now, now),
-            )
-        else:
-            new_title = sess["title"]
-            if new_title == "New Research Session" and question.strip():
-                new_title = question.strip()[:48]
-            conn.execute(
-                "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
-                (new_title, now, session_id),
-            )
+    with session_scope() as s:
+        sess = s.get(ChatSession, session_id)
+        if sess is None:
+            sess = ChatSession(id=session_id, user_id=user_id, title=question.strip()[:48] or DEFAULT_SESSION_TITLE)
+            s.add(sess)
+        elif sess.user_id != user_id:
+            return None
+        elif sess.title == DEFAULT_SESSION_TITLE and question.strip():
+            sess.title = question.strip()[:48]
+        sess.updated_at = now
+        s.flush()
 
-        cur = conn.execute(
-            """
-            INSERT INTO messages (
-                session_id, question, answer, standalone_query,
-                sources_json, stats_json, agent_trace_json, plan_steps_json,
-                sql_result_json, web_results_json, retrieval_time, generation_time, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                session_id,
-                question,
-                answer,
-                standalone_query,
-                json.dumps(sources or []),
-                json.dumps(stats or {}),
-                json.dumps(trace),
-                json.dumps(plan_steps or []),
-                json.dumps(sql_result) if sql_result else None,
-                json.dumps(web_results) if web_results else None,
-                float(retrieval_time),
-                float(generation_time),
-                now,
-            ),
+        msg = Message(
+            session_id=session_id,
+            user_id=user_id,
+            question=question,
+            answer=answer,
+            standalone_query=standalone_query,
+            sources=sources or [],
+            stats=stats or {},
+            agent_trace=trace,
+            plan_steps=plan_steps or [],
+            sql_result=sql_result,
+            web_results=web_results or None,
+            retrieval_time=float(retrieval_time),
+            generation_time=float(generation_time),
         )
-        message_id = int(cur.lastrowid)
-
-        for idx, step in enumerate(trace, start=1):
-            conn.execute(
-                """
-                INSERT INTO agent_runs (message_id, agent_name, step_order, status, latency_ms, summary, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    message_id,
-                    str(step.get("agent", "unknown")),
-                    idx,
-                    str(step.get("status", "completed")),
-                    float(step.get("latency_ms", 0.0)),
-                    str(step.get("summary", "")),
-                    now,
-                ),
+        s.add(msg)
+        s.flush()
+        s.add_all(
+            AgentRun(
+                message_id=msg.id,
+                user_id=user_id,
+                agent_name=str(step.get("agent", "unknown"))[:64],
+                step_order=idx,
+                status=str(step.get("status", "completed"))[:16],
+                latency_ms=float(step.get("latency_ms", 0.0)),
+                summary=str(step.get("summary", "")),
             )
-    return message_id
+            for idx, step in enumerate(trace, start=1)
+        )
+        return int(msg.id)
 
 
-def get_analytics_summary() -> dict:
-    init_db()
-    with get_connection() as conn:
-        agg = conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total_queries,
-                COALESCE(AVG(retrieval_time), 0.0) AS avg_retrieval_time,
-                COALESCE(AVG(generation_time), 0.0) AS avg_generation_time,
-                COALESCE(AVG(retrieval_time + generation_time), 0.0) AS avg_total_latency
-            FROM messages
-            """
-        ).fetchone()
-        sessions_count = conn.execute("SELECT COUNT(*) AS cnt FROM sessions").fetchone()["cnt"]
-        datasets_count = conn.execute("SELECT COUNT(*) AS cnt FROM datasets").fetchone()["cnt"]
-        agent_rows = conn.execute(
-            """
-            SELECT agent_name, COUNT(*) AS runs, COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
-            FROM agent_runs
-            GROUP BY agent_name
-            ORDER BY runs DESC
-            """
-        ).fetchall()
-        recent_rows = conn.execute(
-            """
-            SELECT id, session_id, question, retrieval_time, generation_time, created_at
-            FROM messages
-            ORDER BY id DESC
-            LIMIT 8
-            """
-        ).fetchall()
+# --- Datasets registry -------------------------------------------------------------------
+def list_datasets(user_id: str) -> list[dict]:
+    with session_scope() as s:
+        rows = s.scalars(select(Dataset).where(Dataset.user_id == user_id).order_by(Dataset.uploaded_at.desc())).all()
+        return [
+            {
+                "source_name": d.source_name,
+                "table_name": d.table_name,
+                "row_count": d.row_count,
+                "columns": d.columns or [],
+                "uploaded_at": _iso(d.uploaded_at),
+            }
+            for d in rows
+        ]
+
+
+def clear_all_records(user_id: str) -> None:
+    """Delete a tenant's datasets, workspace SQLite, and chat history (documents handled by vector_store)."""
+    with session_scope() as s:
+        s.execute(delete(Dataset).where(Dataset.user_id == user_id))
+        s.execute(delete(WorkspaceDatabase).where(WorkspaceDatabase.user_id == user_id))
+        s.execute(delete(ChatSession).where(ChatSession.user_id == user_id))
+
+
+# --- Analytics ---------------------------------------------------------------------------
+def get_analytics_summary(user_id: str) -> dict:
+    with session_scope() as s:
+        agg = s.execute(
+            select(
+                func.count(Message.id),
+                func.coalesce(func.avg(Message.retrieval_time), 0.0),
+                func.coalesce(func.avg(Message.generation_time), 0.0),
+                func.coalesce(func.avg(Message.retrieval_time + Message.generation_time), 0.0),
+            ).where(Message.user_id == user_id)
+        ).one()
+        sessions_count = s.scalar(select(func.count()).select_from(ChatSession).where(ChatSession.user_id == user_id))
+        datasets_count = s.scalar(select(func.count()).select_from(Dataset).where(Dataset.user_id == user_id))
+        agent_rows = s.execute(
+            select(AgentRun.agent_name, func.count(AgentRun.id), func.coalesce(func.avg(AgentRun.latency_ms), 0.0))
+            .where(AgentRun.user_id == user_id)
+            .group_by(AgentRun.agent_name)
+            .order_by(func.count(AgentRun.id).desc())
+        ).all()
+        recent = s.execute(
+            select(Message.id, Message.session_id, Message.question, Message.retrieval_time, Message.generation_time, Message.created_at)
+            .where(Message.user_id == user_id)
+            .order_by(Message.id.desc())
+            .limit(8)
+        ).all()
 
     return {
-        "total_queries": int(agg["total_queries"]),
-        "total_sessions": int(sessions_count),
-        "total_datasets": int(datasets_count),
-        "avg_retrieval_time": round(float(agg["avg_retrieval_time"]), 3),
-        "avg_generation_time": round(float(agg["avg_generation_time"]), 3),
-        "avg_total_latency": round(float(agg["avg_total_latency"]), 3),
+        "total_queries": int(agg[0]),
+        "total_sessions": int(sessions_count or 0),
+        "total_datasets": int(datasets_count or 0),
+        "avg_retrieval_time": round(float(agg[1]), 3),
+        "avg_generation_time": round(float(agg[2]), 3),
+        "avg_total_latency": round(float(agg[3]), 3),
         "agent_breakdown": [
-            {
-                "agent": r["agent_name"],
-                "runs": int(r["runs"]),
-                "avg_latency_ms": round(float(r["avg_latency_ms"]), 1),
-            }
-            for r in agent_rows
+            {"agent": name, "runs": int(runs), "avg_latency_ms": round(float(avg), 1)} for name, runs, avg in agent_rows
         ],
-        "recent_queries": [dict(r) for r in recent_rows],
+        "recent_queries": [
+            {
+                "id": r.id,
+                "session_id": r.session_id,
+                "question": r.question,
+                "retrieval_time": r.retrieval_time,
+                "generation_time": r.generation_time,
+                "created_at": _iso(r.created_at),
+            }
+            for r in recent
+        ],
+    }
+
+
+def export_system_rows(user_id: str, limit: int = 500) -> dict[str, tuple[list[str], list[tuple]]]:
+    """Return the tenant's own app tables (as column names + rows) for the SQL sandbox."""
+    from src.models import Document
+
+    with session_scope() as s:
+        docs = s.execute(
+            select(Document.source_name, Document.file_type, Document.chunk_count, Document.size_bytes, Document.uploaded_at)
+            .where(Document.user_id == user_id)
+        ).all()
+        sessions = s.execute(
+            select(ChatSession.id, ChatSession.title, ChatSession.created_at, ChatSession.updated_at).where(
+                ChatSession.user_id == user_id
+            )
+        ).all()
+        messages = s.execute(
+            select(
+                Message.id, Message.session_id, Message.question, Message.answer,
+                Message.retrieval_time, Message.generation_time, Message.created_at,
+            )
+            .where(Message.user_id == user_id)
+            .order_by(Message.id.desc())
+            .limit(limit)
+        ).all()
+        runs = s.execute(
+            select(
+                AgentRun.id, AgentRun.message_id, AgentRun.agent_name, AgentRun.step_order,
+                AgentRun.status, AgentRun.latency_ms, AgentRun.summary, AgentRun.created_at,
+            )
+            .where(AgentRun.user_id == user_id)
+            .order_by(AgentRun.id.desc())
+            .limit(limit * 6)
+        ).all()
+
+    def _rows(rows) -> list[tuple]:
+        return [tuple(_iso(v) if isinstance(v, datetime) else v for v in r) for r in rows]
+
+    return {
+        "documents": (["source_name", "file_type", "chunk_count", "size_bytes", "uploaded_at"], _rows(docs)),
+        "sessions": (["id", "title", "created_at", "updated_at"], _rows(sessions)),
+        "messages": (
+            ["id", "session_id", "question", "answer", "retrieval_time", "generation_time", "created_at"],
+            _rows(messages),
+        ),
+        "agent_runs": (
+            ["id", "message_id", "agent_name", "step_order", "status", "latency_ms", "summary", "created_at"],
+            _rows(runs),
+        ),
     }

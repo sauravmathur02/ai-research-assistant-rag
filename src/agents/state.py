@@ -2,6 +2,8 @@ from typing import Literal, TypedDict
 
 
 class ResearchState(TypedDict, total=False):
+    user_id: str
+    stream_tokens: bool
     question: str
     chat_history: list[dict]
     uploaded_docs: list[str]

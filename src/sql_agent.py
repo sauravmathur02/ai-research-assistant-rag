@@ -1,26 +1,41 @@
+"""Per-tenant SQL sandbox.
+
+Each user's uploaded datasets live in a private SQLite file stored as a blob in Postgres
+(``workspace_databases``). Queries run against a temporary copy that also contains the
+user's *own* app tables (documents, sessions, messages, agent_runs), opened with
+``mode=ro`` and guarded by statement validation, a row cap, and an execution-time budget.
+User SQL therefore never reaches the shared Postgres database.
+"""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import logging
 import os
 from pathlib import Path
 import re
 import sqlite3
 import tempfile
+import time
+
 import pandas as pd
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
 
-from src.llm import generate_content_with_retry, is_api_configured
-from src.sql_store import (
-    get_connection,
-    init_db,
-    list_datasets,
-    register_dataset,
-)
+from src.db import session_scope
+from src.llm import LLMQuotaError, generate_text, is_api_configured
+from src.models import Dataset, WorkspaceDatabase
+from src.sql_store import export_system_rows, list_datasets
 
-logger = logging.getLogger("AI-Research-Assistant.SQL")
+logger = logging.getLogger("ara.sql")
+
+SYSTEM_TABLES = ("documents", "sessions", "messages", "agent_runs")
+QUERY_TIME_BUDGET_SECONDS = 3.0
 
 _DISALLOWED_SQL_KEYWORDS = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|LOAD_EXTENSION)\b",
     re.IGNORECASE,
 )
-
 
 def sanitize_table_name(source_name: str, subtable: str | None = None) -> str:
     """Create a deterministic, SQLite-safe ds_* table identifier."""
@@ -43,79 +58,186 @@ def _normalize_column_names(columns) -> list[str]:
     return cleaned
 
 
-def _write_dataframe_table(df: pd.DataFrame, source_name: str, table_name: str) -> dict:
-    init_db()
+def _write_temp(blob: bytes | None) -> str:
+    fd, path = tempfile.mkstemp(suffix=".db", prefix="ara_ws_")
+    with os.fdopen(fd, "wb") as fh:
+        if blob:
+            fh.write(blob)
+    return path
+
+
+def _remove(path: str) -> None:
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        try:
+            os.remove(path + suffix)
+        except FileNotFoundError:
+            pass
+
+
+def _load_blob(user_id: str) -> bytes | None:
+    with session_scope() as s:
+        return s.scalar(select(WorkspaceDatabase.sqlite_blob).where(WorkspaceDatabase.user_id == user_id))
+
+
+def _df_to_table(conn: sqlite3.Connection, df: pd.DataFrame, table_name: str) -> tuple[list[dict], int]:
     df = df.copy()
     df.columns = _normalize_column_names(df.columns)
-    with get_connection() as conn:
-        df.to_sql(table_name, conn, if_exists="replace", index=False)
-        info = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
-
-    columns = [{"name": row["name"], "type": row["type"] or "TEXT"} for row in info]
-    row_count = int(len(df))
-    register_dataset(source_name=source_name, table_name=table_name, row_count=row_count, columns=columns)
-    return {
-        "source_name": source_name,
-        "table_name": table_name,
-        "row_count": row_count,
-        "columns": columns,
-    }
+    df.to_sql(table_name, conn, if_exists="replace", index=False)
+    info = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+    return [{"name": row[1], "type": row[2] or "TEXT"} for row in info], int(len(df))
 
 
-def ingest_structured_file(file) -> dict:
-    """Ingest an uploaded .csv, .sqlite, or .db file into SQLite ds_* dataset tables."""
-    if hasattr(file, "seek"):
-        file.seek(0)
-    name = getattr(file, "name", "dataset.csv")
-    ext = Path(name).suffix.lower()
-
+def _read_uploaded_tables(file, name: str, ext: str) -> list[tuple[str, pd.DataFrame]]:
+    """Parse an uploaded CSV/SQLite file into (target_table_name, dataframe) pairs."""
     if ext == ".csv":
         df = pd.read_csv(file)
         if df.empty and len(df.columns) == 0:
             raise ValueError(f"CSV file '{name}' has no columns or rows.")
-        table_name = sanitize_table_name(name)
-        meta = _write_dataframe_table(df, source_name=name, table_name=table_name)
-        return {"tables": [meta], "total_rows": meta["row_count"]}
+        return [(sanitize_table_name(name), df)]
 
-    if ext in {".sqlite", ".db"}:
-        raw_bytes = file.read()
-        if not raw_bytes:
-            raise ValueError(f"SQLite file '{name}' is empty.")
-        tmp_path = None
+    raw_bytes = file.read()
+    if not raw_bytes:
+        raise ValueError(f"SQLite file '{name}' is empty.")
+    tmp_path = _write_temp(raw_bytes)
+    try:
+        src_conn = sqlite3.connect(f"file:{Path(tmp_path).resolve().as_posix()}?mode=ro", uri=True)
         try:
-            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-                tmp.write(raw_bytes)
-                tmp_path = tmp.name
-
-            src_conn = sqlite3.connect(f"file:{Path(tmp_path).resolve().as_posix()}?mode=ro", uri=True)
-            try:
-                tables = [
-                    r[0]
-                    for r in src_conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                    ).fetchall()
-                ]
-                if not tables:
-                    raise ValueError(f"No user tables found in SQLite database '{name}'.")
-
-                ingested = []
-                total_rows = 0
-                for tbl in tables:
-                    safe_ident = tbl.replace('"', '""')
-                    df = pd.read_sql_query(f'SELECT * FROM "{safe_ident}"', src_conn)
-                    target_name = sanitize_table_name(name, tbl if len(tables) > 1 else None)
-                    meta = _write_dataframe_table(df, source_name=name, table_name=target_name)
-                    ingested.append(meta)
-                    total_rows += meta["row_count"]
-                return {"tables": ingested, "total_rows": total_rows}
-            finally:
-                src_conn.close()
+            tables = [
+                r[0]
+                for r in src_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            ]
+            if not tables:
+                raise ValueError(f"No user tables found in SQLite database '{name}'.")
+            out = []
+            for tbl in tables[:20]:
+                safe_ident = tbl.replace('"', '""')
+                df = pd.read_sql_query(f'SELECT * FROM "{safe_ident}" LIMIT 200000', src_conn)
+                out.append((sanitize_table_name(name, tbl if len(tables) > 1 else None), df))
+            return out
         finally:
-            if tmp_path and os.path.exists(tmp_path):
-                os.remove(tmp_path)
+            src_conn.close()
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(f"'{name}' is not a valid SQLite database: {exc}") from exc
+    finally:
+        _remove(tmp_path)
 
-    raise ValueError(f"Unsupported structured dataset extension '{ext}'. Use .csv, .sqlite, or .db.")
 
+def ingest_structured_file(user_id: str, file, max_workspace_bytes: int = 20 * 1024 * 1024) -> dict:
+    """Ingest a .csv/.sqlite/.db upload into the tenant's private SQLite workspace."""
+    if hasattr(file, "seek"):
+        file.seek(0)
+    name = getattr(file, "name", "dataset.csv")
+    ext = Path(name).suffix.lower()
+    if ext not in {".csv", ".sqlite", ".db"}:
+        raise ValueError(f"Unsupported structured dataset extension '{ext}'. Use .csv, .sqlite, or .db.")
+    parsed = _read_uploaded_tables(file, name, ext)
+
+    with session_scope() as s:
+        # Serialise concurrent uploads for the same tenant with a row lock.
+        s.execute(
+            insert(WorkspaceDatabase)
+            .values(user_id=user_id, sqlite_blob=b"", size_bytes=0, version=0)
+            .on_conflict_do_nothing(index_elements=["user_id"])
+        )
+        ws = s.scalars(select(WorkspaceDatabase).where(WorkspaceDatabase.user_id == user_id).with_for_update()).one()
+        path = _write_temp(ws.sqlite_blob or None)
+        try:
+            conn = sqlite3.connect(path)
+            try:
+                ingested = []
+                for table_name, df in parsed:
+                    columns, row_count = _df_to_table(conn, df, table_name)
+                    ingested.append({"source_name": name, "table_name": table_name, "row_count": row_count, "columns": columns})
+                conn.commit()
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
+            blob = Path(path).read_bytes()
+        finally:
+            _remove(path)
+
+        if len(blob) > max_workspace_bytes:
+            raise ValueError(
+                f"Dataset storage limit reached ({max_workspace_bytes // (1024 * 1024)} MB). Delete a dataset and retry."
+            )
+        ws.sqlite_blob = blob
+        ws.size_bytes = len(blob)
+        ws.version += 1
+        ws.updated_at = datetime.now(timezone.utc)
+
+        for meta in ingested:
+            stmt = insert(Dataset).values(user_id=user_id, **meta, uploaded_at=datetime.now(timezone.utc))
+            s.execute(
+                stmt.on_conflict_do_update(
+                    constraint="uq_datasets_user_table",
+                    set_={
+                        "source_name": stmt.excluded.source_name,
+                        "row_count": stmt.excluded.row_count,
+                        "columns": stmt.excluded.columns,
+                        "uploaded_at": stmt.excluded.uploaded_at,
+                    },
+                )
+            )
+    return {"tables": ingested, "total_rows": sum(t["row_count"] for t in ingested)}
+
+
+def delete_dataset(user_id: str, table_name: str) -> bool:
+    if not re.fullmatch(r"ds_[a-z0-9_]+", table_name):
+        return False
+    with session_scope() as s:
+        ds = s.scalar(select(Dataset).where(Dataset.user_id == user_id, Dataset.table_name == table_name))
+        if ds is None:
+            return False
+        ws = s.scalars(select(WorkspaceDatabase).where(WorkspaceDatabase.user_id == user_id).with_for_update()).first()
+        if ws is not None and ws.sqlite_blob:
+            path = _write_temp(ws.sqlite_blob)
+            try:
+                conn = sqlite3.connect(path)
+                try:
+                    conn.execute(f'DROP TABLE IF EXISTS "{table_name}"')
+                    conn.commit()
+                    conn.execute("VACUUM")
+                finally:
+                    conn.close()
+                ws.sqlite_blob = Path(path).read_bytes()
+                ws.size_bytes = len(ws.sqlite_blob)
+                ws.version += 1
+            finally:
+                _remove(path)
+        s.execute(delete(Dataset).where(Dataset.id == ds.id))
+    return True
+
+
+def workspace_size_bytes(user_id: str) -> int:
+    with session_scope() as s:
+        return int(s.scalar(select(WorkspaceDatabase.size_bytes).where(WorkspaceDatabase.user_id == user_id)) or 0)
+
+
+@contextmanager
+def _sandbox(user_id: str) -> Iterator[sqlite3.Connection]:
+    """Materialise the tenant's datasets + own app tables into a temp file opened read-only."""
+    path = _write_temp(_load_blob(user_id))
+    try:
+        rw = sqlite3.connect(path)
+        try:
+            for table, (columns, rows) in export_system_rows(user_id).items():
+                cols_sql = ", ".join(f'"{c}"' for c in columns)
+                rw.execute(f'CREATE TABLE IF NOT EXISTS "{table}" ({cols_sql})')
+                if rows:
+                    rw.executemany(f'INSERT INTO "{table}" VALUES ({", ".join("?" for _ in columns)})', rows)
+            rw.commit()
+        finally:
+            rw.close()
+        ro = sqlite3.connect(f"file:{Path(path).resolve().as_posix()}?mode=ro", uri=True)
+        ro.row_factory = sqlite3.Row
+        try:
+            yield ro
+        finally:
+            ro.close()
+    finally:
+        _remove(path)
 
 def validate_read_only_sql(sql: str, max_rows: int = 100) -> str:
     """Validate that sql is a single read-only SELECT/WITH statement and cap row count."""
@@ -147,67 +269,62 @@ def _serialize_cell(value):
     return str(value)
 
 
-def execute_read_only_sql(sql: str) -> dict:
-    """Execute a validated read-only SQL query against SQLite URI mode=ro."""
-    init_db()
+def _empty_result(sql: str, error: str) -> dict:
+    return {"sql": sql, "columns": [], "rows": [], "row_count": 0, "error": error}
+
+
+def _run_on_conn(conn: sqlite3.Connection, safe_sql: str) -> dict:
+    deadline = time.monotonic() + QUERY_TIME_BUDGET_SECONDS
+    conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10_000)
+    try:
+        cur = conn.execute(safe_sql)
+        columns = [desc[0] for desc in (cur.description or [])]
+        rows = [[_serialize_cell(cell) for cell in tuple(row)] for row in cur.fetchall()]
+        return {"sql": safe_sql, "columns": columns, "rows": rows, "row_count": len(rows), "error": None}
+    except sqlite3.OperationalError as exc:
+        msg = "Query exceeded the time budget." if "interrupted" in str(exc).lower() else str(exc)
+        return _empty_result(safe_sql, msg)
+    except Exception as exc:
+        return _empty_result(safe_sql, str(exc))
+    finally:
+        conn.set_progress_handler(None, 0)
+
+
+def execute_read_only_sql(user_id: str, sql: str) -> dict:
+    """Validate and execute a read-only query inside the tenant's SQLite sandbox."""
     try:
         safe_sql = validate_read_only_sql(sql)
     except ValueError as exc:
-        return {
-            "sql": sql.strip(),
-            "columns": [],
-            "rows": [],
-            "row_count": 0,
-            "error": str(exc),
-        }
-
-    try:
-        with get_connection(readonly=True) as conn:
-            cur = conn.execute(safe_sql)
-            columns = [desc[0] for desc in (cur.description or [])]
-            raw_rows = cur.fetchall()
-        rows = [[_serialize_cell(cell) for cell in tuple(row)] for row in raw_rows]
-        return {
-            "sql": safe_sql,
-            "columns": columns,
-            "rows": rows,
-            "row_count": len(rows),
-            "error": None,
-        }
-    except Exception as exc:
-        return {
-            "sql": safe_sql,
-            "columns": [],
-            "rows": [],
-            "row_count": 0,
-            "error": str(exc),
-        }
+        return _empty_result(sql.strip(), str(exc))
+    with _sandbox(user_id) as conn:
+        return _run_on_conn(conn, safe_sql)
 
 
-def get_sql_schema_summary() -> list[dict]:
-    """Introspect SQLite datasets and core system tables with columns and row counts."""
-    init_db()
-    dataset_names = {d["table_name"] for d in list_datasets()}
+def _schema_from_conn(conn: sqlite3.Connection, dataset_names: set[str]) -> list[dict]:
     tables_out = []
-    with get_connection(readonly=True) as conn:
-        rows = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        ).fetchall()
-        for row in rows:
-            tname = row["name"]
-            safe_t = tname.replace('"', '""')
-            col_rows = conn.execute(f'PRAGMA table_info("{safe_t}")').fetchall()
-            cnt = conn.execute(f'SELECT COUNT(*) AS cnt FROM "{safe_t}"').fetchone()["cnt"]
-            tables_out.append(
-                {
-                    "table_name": tname,
-                    "kind": "dataset" if tname in dataset_names or tname.startswith("ds_") else "system",
-                    "row_count": int(cnt),
-                    "columns": [{"name": c["name"], "type": c["type"] or "TEXT"} for c in col_rows],
-                }
-            )
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    for row in rows:
+        tname = row["name"]
+        safe_t = tname.replace('"', '""')
+        col_rows = conn.execute(f'PRAGMA table_info("{safe_t}")').fetchall()
+        cnt = conn.execute(f'SELECT COUNT(*) AS cnt FROM "{safe_t}"').fetchone()["cnt"]
+        tables_out.append(
+            {
+                "table_name": tname,
+                "kind": "dataset" if tname in dataset_names or tname.startswith("ds_") else "system",
+                "row_count": int(cnt),
+                "columns": [{"name": c["name"], "type": c["type"] or "TEXT"} for c in col_rows],
+            }
+        )
     return tables_out
 
+
+def get_sql_schema_summary(user_id: str) -> list[dict]:
+    dataset_names = {d["table_name"] for d in list_datasets(user_id)}
+    with _sandbox(user_id) as conn:
+        return _schema_from_conn(conn, dataset_names)
 
 def _heuristic_sql_for_question(question: str, schema: list[dict]) -> str:
     q = question.lower()
@@ -248,27 +365,19 @@ def _format_schema_for_prompt(schema: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def run_text_to_sql(question: str) -> dict:
-    """Translate a natural-language question to read-only SQLite SQL and execute it."""
-    schema = get_sql_schema_summary()
-    if not schema:
-        return {
-            "sql": "",
-            "columns": [],
-            "rows": [],
-            "row_count": 0,
-            "error": "No SQLite tables found.",
-            "mode": "empty",
-        }
+def run_text_to_sql(user_id: str, question: str) -> dict:
+    """Translate a natural-language question to read-only SQLite SQL and execute it in the sandbox."""
+    dataset_names = {d["table_name"] for d in list_datasets(user_id)}
+    with _sandbox(user_id) as conn:
+        schema = _schema_from_conn(conn, dataset_names)
 
-    if not is_api_configured():
-        heuristic_sql = _heuristic_sql_for_question(question, schema)
-        res = execute_read_only_sql(heuristic_sql)
-        res["mode"] = "heuristic"
-        return res
+        if not is_api_configured():
+            res = _run_validated(conn, _heuristic_sql_for_question(question, schema))
+            res["mode"] = "heuristic"
+            return res
 
-    schema_text = _format_schema_for_prompt(schema)
-    prompt = f"""You are an expert SQLite SQL analyst. Convert the user's question into a SINGLE valid read-only SQLite SELECT query.
+        schema_text = _format_schema_for_prompt(schema)
+        prompt = f"""You are an expert SQLite SQL analyst. Convert the user's question into a SINGLE valid read-only SQLite SELECT query.
 
 Available SQLite Schema:
 {schema_text}
@@ -282,28 +391,29 @@ Rules:
 Question: {question}
 
 SQL:"""
+        try:
+            result = _run_validated(conn, generate_text(prompt, purpose="sql"))
+            if result["error"]:
+                retry_prompt = (
+                    f"The previous SQLite query failed with error: {result['error']}\n"
+                    f"Schema:\n{schema_text}\n"
+                    f"Original question: {question}\n"
+                    f"Failed SQL: {result['sql']}\n"
+                    "Fix the SQL query and return ONLY a valid read-only SQLite SELECT query:"
+                )
+                result = _run_validated(conn, generate_text(retry_prompt, purpose="sql_fix"))
+            result["mode"] = "llm"
+            return result
+        except (LLMQuotaError, Exception) as exc:
+            logger.warning("LLM Text-to-SQL failed (%s); using deterministic fallback SQL.", exc)
+            res = _run_validated(conn, _heuristic_sql_for_question(question, schema))
+            res["mode"] = "heuristic_fallback"
+            return res
 
+
+def _run_validated(conn: sqlite3.Connection, sql: str) -> dict:
     try:
-        response = generate_content_with_retry(prompt)
-        candidate_sql = getattr(response, "text", "") or ""
-        result = execute_read_only_sql(candidate_sql)
-
-        if result["error"]:
-            retry_prompt = (
-                f"The previous SQLite query failed with error: {result['error']}\n"
-                f"Schema:\n{schema_text}\n"
-                f"Original question: {question}\n"
-                f"Failed SQL: {result['sql']}\n"
-                "Fix the SQL query and return ONLY a valid read-only SQLite SELECT query:"
-            )
-            retry_resp = generate_content_with_retry(retry_prompt)
-            fixed_sql = getattr(retry_resp, "text", "") or ""
-            result = execute_read_only_sql(fixed_sql)
-        result["mode"] = "llm"
-        return result
-    except Exception as exc:
-        logger.warning(f"LLM Text-to-SQL failed ({exc}); using deterministic fallback SQL.")
-        heuristic_sql = _heuristic_sql_for_question(question, schema)
-        res = execute_read_only_sql(heuristic_sql)
-        res["mode"] = "heuristic_fallback"
-        return res
+        safe_sql = validate_read_only_sql(sql)
+    except ValueError as exc:
+        return _empty_result(sql.strip(), str(exc))
+    return _run_on_conn(conn, safe_sql)
