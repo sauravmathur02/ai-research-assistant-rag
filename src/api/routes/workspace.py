@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException
 
 from src.api.deps import CurrentUser, UserApiKey
 from src.api.routes.query import charge_daily_query
-from src.api.schemas import SearchRequest, SessionCreateRequest, SqlRequest
+from src.api.schemas import FeedbackRequest, SearchRequest, SessionCreateRequest, SessionRenameRequest, SqlRequest
 from src.llm import use_api_key
 from src.search import search_knowledge_base, web_search
 from src.sql_agent import execute_read_only_sql, get_sql_schema_summary, run_text_to_sql
@@ -16,6 +16,8 @@ from src.sql_store import (
     get_session_messages,
     list_datasets,
     list_sessions,
+    rename_session,
+    set_message_feedback,
 )
 
 router = APIRouter(prefix="/api", tags=["workspace"])
@@ -37,6 +39,21 @@ def read_session(session_id: str, principal: CurrentUser) -> dict:
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found.")
     return {"session": sess, "messages": get_session_messages(principal.user_id, session_id)}
+
+
+@router.patch("/sessions/{session_id}")
+def update_session(session_id: str, body: SessionRenameRequest, principal: CurrentUser) -> dict:
+    sess = rename_session(principal.user_id, session_id, body.title)
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return {"session": sess}
+
+
+@router.post("/messages/{message_id}/feedback")
+def message_feedback(message_id: int, body: FeedbackRequest, principal: CurrentUser) -> dict:
+    if not set_message_feedback(principal.user_id, message_id, body.value):
+        raise HTTPException(status_code=404, detail="Message not found.")
+    return {"ok": True, "feedback": body.value or None}
 
 
 @router.delete("/sessions/{session_id}")

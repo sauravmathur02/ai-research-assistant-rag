@@ -63,6 +63,14 @@ class SessionCreateRequest(BaseModel):
     title: str = Field(default="New Research Session", max_length=120)
 
 
+class SessionRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+
+
+class FeedbackRequest(BaseModel):
+    value: Literal[-1, 0, 1]
+
+
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=500)
     mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"

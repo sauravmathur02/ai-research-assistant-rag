@@ -160,6 +160,7 @@ def retrieve_relevant_chunks(
                 "chunk_index": hit["chunk_index"],
                 "content": hit["content"],
                 "similarity": int(similarity * 100),
+                "keyword_score": round(keyword_score, 3),
                 "combined_score": similarity * (1.0 - alpha) + keyword_score * alpha,
             }
         )
@@ -203,6 +204,7 @@ def retrieve_relevant_chunks(
             "chunk_index": cand["chunk_index"],
             "content": cand["content"],
             "similarity": cand["similarity"],
+            "keyword_score": cand["keyword_score"],
             **({"rerank_score": cand["rerank_score"]} if "rerank_score" in cand else {}),
         }
         for cand in top_candidates

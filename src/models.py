@@ -14,6 +14,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -154,6 +155,7 @@ class Message(Base):
     web_results: Mapped[list | None] = mapped_column(JSONB)
     retrieval_time: Mapped[float] = mapped_column(Float, default=0.0)
     generation_time: Mapped[float] = mapped_column(Float, default=0.0)
+    feedback: Mapped[int | None] = mapped_column(SmallInteger)  # 1 helpful, -1 not helpful
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

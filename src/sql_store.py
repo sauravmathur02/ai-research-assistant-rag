@@ -53,6 +53,25 @@ def get_session(user_id: str, session_id: str) -> dict | None:
         return _session_dict(sess) if sess else None
 
 
+def rename_session(user_id: str, session_id: str, title: str) -> dict | None:
+    with session_scope() as s:
+        sess = s.scalar(select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user_id))
+        if sess is None:
+            return None
+        sess.title = (title.strip() or DEFAULT_SESSION_TITLE)[:120]
+        return _session_dict(sess)
+
+
+def set_message_feedback(user_id: str, message_id: int, value: int) -> bool:
+    """Record 1 (helpful), -1 (not helpful) or 0 (clear) on the tenant's own message."""
+    with session_scope() as s:
+        msg = s.scalar(select(Message).where(Message.id == message_id, Message.user_id == user_id))
+        if msg is None:
+            return False
+        msg.feedback = value or None
+        return True
+
+
 def delete_session(user_id: str, session_id: str) -> bool:
     with session_scope() as s:
         res = s.execute(delete(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user_id))
@@ -74,6 +93,7 @@ def _message_dict(m: Message) -> dict:
         "web_results": m.web_results or [],
         "retrieval_time": m.retrieval_time,
         "generation_time": m.generation_time,
+        "feedback": m.feedback,
         "total_response_time": m.retrieval_time + m.generation_time,
         "created_at": _iso(m.created_at),
     }
@@ -192,6 +212,11 @@ def get_analytics_summary(user_id: str) -> dict:
             .group_by(AgentRun.agent_name)
             .order_by(func.count(AgentRun.id).desc())
         ).all()
+        feedback_rows = s.execute(
+            select(Message.feedback, func.count(Message.id))
+            .where(Message.user_id == user_id, Message.feedback.is_not(None))
+            .group_by(Message.feedback)
+        ).all()
         recent = s.execute(
             select(
                 Message.id,
@@ -210,6 +235,10 @@ def get_analytics_summary(user_id: str) -> dict:
         "total_queries": int(agg[0]),
         "total_sessions": int(sessions_count or 0),
         "total_datasets": int(datasets_count or 0),
+        "feedback": {
+            "helpful": int(sum(n for v, n in feedback_rows if v == 1)),
+            "not_helpful": int(sum(n for v, n in feedback_rows if v == -1)),
+        },
         "avg_retrieval_time": round(float(agg[1]), 3),
         "avg_generation_time": round(float(agg[2]), 3),
         "avg_total_latency": round(float(agg[3]), 3),
