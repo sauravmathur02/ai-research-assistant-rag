@@ -12,6 +12,12 @@ env/
 
 chroma_db/
 chroma_db_test/
+chroma_db_eval/
+data/
+.pytest_cache/
+tests/
+frontend/node_modules/
+frontend/dist/
 *.db
 *.log
 

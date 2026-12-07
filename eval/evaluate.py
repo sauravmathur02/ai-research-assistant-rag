@@ -10,6 +10,7 @@ os.environ["CHROMA_COLLECTION_NAME"] = "eval_documents"
 
 logging.basicConfig(level=logging.ERROR)
 
+from src.chunker import chunk_text
 from src.embedding import create_embeddings
 from src.vector_store import store_chunks, reset_collection
 from src.rag import ask_question
@@ -190,7 +191,7 @@ def setup_benchmark_db(benchmark: list):
     print("📦  Setting up benchmark vector store...")
     reset_collection()
     for entry in benchmark:
-        chunks = [entry["doc_text"]]
+        chunks = chunk_text(entry["doc_text"]) or [entry["doc_text"]]
         embeddings = create_embeddings(chunks)
         store_chunks(chunks, embeddings, source_name=entry["doc_name"])
     print(f"    ✅  {len(benchmark)} documents ingested.\n")
@@ -200,8 +201,8 @@ def run_evaluation(benchmark: list) -> list:
     results = []
 
     print("🔬  Running evaluation...\n")
-    print(f"{'#':<4} {'Question':<52} {'CtxRel':>7} {'Faith':>7} {'Recall':>7} {'Latency':>8}")
-    print("─" * 90)
+    print(f"{'#':<4} {'Question':<52} {'CtxRel':>7} {'Faith':>7} {'Recall':>7} {'Latency':>8} {'Mode':>9}")
+    print("─" * 100)
 
     for i, entry in enumerate(benchmark, start=1):
         question = entry["question"]
@@ -209,10 +210,14 @@ def run_evaluation(benchmark: list) -> list:
         try:
             answer, sources, ret_time, gen_time, standalone, stats = ask_question(question)
             total_latency = ret_time + gen_time
+            fallback_used = bool(
+                stats.get("fallback_used")
+                or answer.startswith("[Warning] **Gemini API Error")
+            )
 
-            ctx_rel  = context_relevance(question, sources)
-            faith    = answer_faithfulness(answer, sources)
-            recall   = retrieval_recall(sources, entry["expected_keywords"])
+            ctx_rel = context_relevance(question, sources)
+            faith = 0.0 if fallback_used else answer_faithfulness(answer, sources)
+            recall = retrieval_recall(sources, entry["expected_keywords"])
 
             result = {
                 "id": i,
@@ -227,6 +232,7 @@ def run_evaluation(benchmark: list) -> list:
                 "generation_time_s": round(gen_time, 3),
                 "total_latency_s": round(total_latency, 3),
                 "comparison_mode": stats.get("comparison_mode", False),
+                "fallback_used": fallback_used,
                 "standalone_query": standalone,
                 "error": None,
             }
@@ -240,20 +246,24 @@ def run_evaluation(benchmark: list) -> list:
                 "answer_faithfulness": 0.0,
                 "retrieval_recall": 0.0,
                 "total_latency_s": 0.0,
+                "fallback_used": False,
             }
 
         results.append(result)
 
         q_short = question[:50] + ".." if len(question) > 50 else question
         if result["error"]:
-            print(f"{i:<4} {q_short:<52} {'ERROR':>7} {'ERROR':>7} {'ERROR':>7} {'N/A':>8}")
+            print(f"{i:<4} {q_short:<52} {'ERROR':>7} {'ERROR':>7} {'ERROR':>7} {'N/A':>8} {'ERROR':>9}")
         else:
+            mode_lbl = "FALLBACK" if result["fallback_used"] else "LLM"
+            faith_str = "  N/A  " if result["fallback_used"] else f"{faith:>7.2f}"
             print(
                 f"{i:<4} {q_short:<52} "
                 f"{ctx_rel:>7.2f} "
-                f"{faith:>7.2f} "
+                f"{faith_str} "
                 f"{recall:>7.2f} "
-                f"{total_latency:>7.2f}s"
+                f"{total_latency:>7.2f}s "
+                f"{mode_lbl:>9}"
             )
 
     return results
@@ -264,19 +274,26 @@ def compute_summary(results: list) -> dict:
     if not valid:
         return {}
 
-    def avg(key):
-        return round(sum(r[key] for r in valid) / len(valid), 3)
+    llm_valid = [r for r in valid if not r.get("fallback_used")]
+    fallback_count = len(valid) - len(llm_valid)
+
+    def avg(items, key):
+        if not items:
+            return 0.0
+        return round(sum(r[key] for r in items) / len(items), 3)
 
     return {
         "total_questions": len(results),
         "successful_runs": len(valid),
+        "llm_successful_runs": len(llm_valid),
+        "fallback_runs": fallback_count,
         "failed_runs": len(results) - len(valid),
-        "avg_context_relevance": avg("context_relevance"),
-        "avg_answer_faithfulness": avg("answer_faithfulness"),
-        "avg_retrieval_recall": avg("retrieval_recall"),
-        "avg_total_latency_s": avg("total_latency_s"),
-        "avg_retrieval_time_s": avg("retrieval_time_s"),
-        "avg_generation_time_s": avg("generation_time_s"),
+        "avg_context_relevance": avg(valid, "context_relevance"),
+        "avg_answer_faithfulness": avg(llm_valid, "answer_faithfulness") if llm_valid else None,
+        "avg_retrieval_recall": avg(valid, "retrieval_recall"),
+        "avg_total_latency_s": avg(valid, "total_latency_s"),
+        "avg_retrieval_time_s": avg(valid, "retrieval_time_s"),
+        "avg_generation_time_s": avg(valid, "generation_time_s"),
     }
 
 
@@ -287,6 +304,9 @@ def save_results(results: list, summary: dict):
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump({"summary": summary, "results": results}, f, indent=2, ensure_ascii=False)
 
+    avg_faith = summary.get("avg_answer_faithfulness")
+    faith_display = f"{avg_faith:.3f}" if avg_faith is not None else "N/A (offline fallback)"
+
     txt_path = "eval/evaluation_summary.txt"
     with open(txt_path, "w", encoding="utf-8") as f:
         f.write("=" * 60 + "\n")
@@ -295,12 +315,14 @@ def save_results(results: list, summary: dict):
 
         f.write(f"Total Questions Evaluated : {summary.get('total_questions', 0)}\n")
         f.write(f"Successful Runs           : {summary.get('successful_runs', 0)}\n")
+        f.write(f"LLM-Synthesized Runs      : {summary.get('llm_successful_runs', 0)}\n")
+        f.write(f"Offline Fallback Runs     : {summary.get('fallback_runs', 0)}\n")
         f.write(f"Failed Runs               : {summary.get('failed_runs', 0)}\n\n")
 
         f.write("Aggregate Metrics\n")
         f.write("-" * 40 + "\n")
         f.write(f"Avg Context Relevance     : {summary.get('avg_context_relevance', 0):.3f}\n")
-        f.write(f"Avg Answer Faithfulness   : {summary.get('avg_answer_faithfulness', 0):.3f}\n")
+        f.write(f"Avg Answer Faithfulness   : {faith_display}\n")
         f.write(f"Avg Retrieval Recall      : {summary.get('avg_retrieval_recall', 0):.3f}\n")
         f.write(f"Avg Retrieval Latency     : {summary.get('avg_retrieval_time_s', 0):.3f}s\n")
         f.write(f"Avg Generation Latency    : {summary.get('avg_generation_time_s', 0):.3f}s\n")
@@ -313,8 +335,10 @@ def save_results(results: list, summary: dict):
             if r.get("error"):
                 f.write(f"  ERROR: {r['error']}\n")
             else:
+                faith_line = "N/A (fallback)" if r.get("fallback_used") else f"{r['answer_faithfulness']:.3f}"
+                f.write(f"  Mode                : {'Fallback' if r.get('fallback_used') else 'LLM'}\n")
                 f.write(f"  Context Relevance   : {r['context_relevance']:.3f}\n")
-                f.write(f"  Answer Faithfulness : {r['answer_faithfulness']:.3f}\n")
+                f.write(f"  Answer Faithfulness : {faith_line}\n")
                 f.write(f"  Retrieval Recall    : {r['retrieval_recall']:.3f}\n")
                 f.write(f"  Total Latency       : {r['total_latency_s']:.3f}s\n")
 
@@ -330,11 +354,15 @@ def main():
     results = run_evaluation(BENCHMARK)
     summary = compute_summary(results)
 
-    print("\n" + "─" * 90)
+    avg_faith = summary.get("avg_answer_faithfulness")
+    faith_display = f"{avg_faith:.3f}" if avg_faith is not None else "N/A (offline fallback)"
+
+    print("\n" + "─" * 100)
     print("📊  AGGREGATE METRICS")
-    print("─" * 90)
+    print("─" * 100)
+    print(f"  LLM / Fallback Runs     : {summary.get('llm_successful_runs', 0)} / {summary.get('fallback_runs', 0)}")
     print(f"  Avg Context Relevance   : {summary.get('avg_context_relevance', 0):.3f}")
-    print(f"  Avg Answer Faithfulness : {summary.get('avg_answer_faithfulness', 0):.3f}")
+    print(f"  Avg Answer Faithfulness : {faith_display}")
     print(f"  Avg Retrieval Recall    : {summary.get('avg_retrieval_recall', 0):.3f}")
     print(f"  Avg Retrieval Latency   : {summary.get('avg_retrieval_time_s', 0):.3f}s")
     print(f"  Avg Generation Latency  : {summary.get('avg_generation_time_s', 0):.3f}s")

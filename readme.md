@@ -1,152 +1,92 @@
 # AI Research Assistant
 
-A Multi-Document Retrieval-Augmented Generation (RAG) System built using Streamlit, ChromaDB, Sentence Transformers, and Google Gemini.
+A Multi-Agent, Multi-Document Retrieval-Augmented Generation (RAG) & SQL Analytics Platform built with React, Vite, FastAPI, LangGraph, ChromaDB, SQLite, Sentence Transformers, and Google Gemini.
 
 ## Overview
 
-AI Research Assistant enables users to upload multiple documents (PDF, DOCX, TXT), perform semantic search, ask natural language questions, compare information across documents, and receive grounded answers with source citations.
-
-The system combines Retrieval-Augmented Generation (RAG), hybrid retrieval, conversation memory, and multi-document reasoning to provide accurate and explainable responses.
+AI Research Assistant enables users to upload documents (PDF, DOCX, TXT) and structured datasets (CSV, SQLite/DB), perform direct hybrid/semantic/keyword search, run Text-to-SQL or read-only SQL queries, orchestrate multi-agent workflows with LangGraph, and inspect execution traces and grounded citations.
 
 ---
 
 ## Features
 
-### Document Processing
+### LangGraph Multi-Agent Workflow
+* **Planner Agent**: Rewrites follow-up queries, routes between RAG, SQL, Comparison, and Web tools, and builds an explicit execution plan.
+* **RAG Retriever Agent**: Hybrid semantic + keyword retrieval with partitioned cross-document balancing.
+* **SQL Analyst Agent**: Read-only Text-to-SQL with automatic syntax self-correction over uploaded datasets & app metrics.
+* **Web Researcher Agent**: Optional DuckDuckGo web search fallback/augmentation (`ddgs`).
+* **Synthesizer & Verifier Agents**: Grounded citation synthesis plus automatic retry loop when local context is insufficient and Web Search is enabled.
 
-* PDF Upload
-* DOCX Upload
-* TXT Upload
-* Automatic Text Extraction
-* Intelligent Chunking
+### Knowledge-Base Search & SQL Explorer
+* Dedicated **Search** tab with `Hybrid`, `Semantic`, and `Keyword` modes, document filters, similarity threshold slider, matched term highlights, and optional live web results.
+* Dedicated **SQL Explorer** tab with schema browser (`documents`, `sessions`, `messages`, `agent_runs`, and `ds_*` datasets), Text-to-SQL generator, read-only SQL editor, and CSV export.
+* Persistent **SQLite Sessions** (`./data/assistant.db`) saving chat history, agent traces, and latency telemetry.
 
-### Retrieval Pipeline
-
-* Sentence Transformer Embeddings
-* ChromaDB Vector Storage
-* Hybrid Retrieval
-* Query Rewriting
-* Multi-Document Search
-
-### Generative AI
-
-* Google Gemini Integration
-* Context-Aware Answers
-* Source Citations
-* Conversation Memory
-* Comparison Query Support
-
-### Evaluation Dashboard
-
-* Retrieval Latency
-* Generation Latency
-* Total Response Time
-* Document Statistics
-* Chunk Statistics
-
-### Production Features
-
-* Dockerized Deployment
-* Rate Limit Handling
-* Offline Fallback Responses
-* Duplicate Document Detection
+### Web UI (React + CSS + Dark/Light Theme)
+* 6-tab workspace: **Documents**, **Search**, **Research Assistant**, **SQL Explorer**, **RAG Analytics**, and **Cross-Document Analysis**.
+* Resizable sidebar with session switcher, live health status, and persistent Dark/Light theme toggle.
 
 ---
 
 ## Tech Stack
 
-* Python
-* Streamlit
-* ChromaDB
-* Sentence Transformers
-* LangChain Text Splitters
-* Google Gemini
-* Docker
+* **Frontend**: React 19, Vite, CSS3 (`data-theme` dark/light variables), `react-markdown` + `remark-gfm`, `lucide-react`
+* **Backend**: FastAPI, Uvicorn, LangGraph, SQLite3, Pandas, `ddgs`
+* **RAG & AI**: ChromaDB, Sentence Transformers (`all-MiniLM-L6-v2`), LangChain Text Splitters, Google Gemini (`gemini-2.5-flash-lite`)
 
 ---
 
-## System Architecture
+## Local Setup & Run
 
-Document Upload
-↓
-Text Extraction
-↓
-Chunking
-↓
-Embedding Generation
-↓
-ChromaDB Storage
-↓
-Semantic Retrieval
-↓
-Hybrid Reranking
-↓
-Gemini LLM
-↓
-Answer + Citations
-
----
-
-## Installation
-
+### 1. Backend & Python Environment
 ```bash
-git clone <repo-url>
-
-cd AI-Research-Assistant
-
-python -m venv venv
-
-venv\Scripts\activate
-
+cd ai-research-assistant-rag
+python -m venv .venv
+.venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-Create:
-
+Copy `.env.example` to `.env` and set your Gemini API key:
 ```env
-GOOGLE_API_KEY=your_api_key
+GEMINI_API_KEY=your_gemini_api_key_here
+SQLITE_DB_PATH=./data/assistant.db
 ```
 
-Run:
+### 2. Build Frontend & Run Single Server
+```bash
+cd frontend
+npm install
+npm run build
+cd ..
+uvicorn api:app --host 0.0.0.0 --port 8000
+```
+Open `http://localhost:8000`.
+
+### 3. Development Mode (Hot Reload)
+```bash
+# Terminal 1 — FastAPI backend
+uvicorn api:app --reload --port 8000
+
+# Terminal 2 — Vite React frontend
+cd frontend
+npm run dev
+```
+Open `http://localhost:5173`.
+
+---
+
+## Tests & Evaluation
 
 ```bash
-streamlit run app.py
+pytest -v
+python -m eval.evaluate
 ```
 
 ---
 
 ## Docker Deployment
 
-Build:
-
 ```bash
-docker build -t ai-research-assistant .
+docker compose up --build
 ```
-
-Run:
-
-```bash
-docker run -p 8501:8501 \
--e GOOGLE_API_KEY=YOUR_KEY \
-ai-research-assistant
-```
-
----
-
-## Example Queries
-
-* What is RAG?
-* Summarize this research paper.
-* Compare Resume.pdf and ResearchPaper.pdf.
-* What skills in my resume are related to this project?
-* What are the key findings of the uploaded documents?
-
----
-
-## Future Work
-
-* Cross-Encoder Reranking
-* OCR Support
-* Knowledge Graph Generation
-* Multi-Agent Workflows
-* Authentication System
+Open `http://localhost:8000`.

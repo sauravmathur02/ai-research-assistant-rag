@@ -1,11 +1,14 @@
 venv/
+.venv/
 __pycache__/
+.pytest_cache/
 *.pyc
 .env
 .streamlit/
 chroma_db/
 chroma_db_test/
 chroma_db_eval/
+data/
 .cache/
 .vscode/
 .idea/
@@ -14,3 +17,5 @@ Thumbs.db
 eval/evaluation_results.json
 eval/evaluation_summary.txt
 TECHNICAL_REPORT.md
+frontend/node_modules/
+frontend/dist/
