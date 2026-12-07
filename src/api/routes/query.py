@@ -159,7 +159,7 @@ async def query_stream(req: QueryRequest, principal: CurrentUser, api_key: UserA
             while True:
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_SECONDS)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     yield ": keep-alive\n\n"
                     continue
                 if item is _SENTINEL:

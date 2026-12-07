@@ -117,7 +117,7 @@ def test_comparison_retrieval_covers_every_targeted_document(user_id):
     _ingest(user_id, "py.txt", "Python is dynamically typed.")
     _ingest(user_id, "rs.txt", "Rust is statically typed with a borrow checker.")
     _ingest(user_id, "go.txt", "Go has goroutines.")
-    answer, sources, *_rest, stats = rag.ask_question(user_id, "Compare py.txt and rs.txt typing")
+    _answer, sources, *_rest, stats = rag.ask_question(user_id, "Compare py.txt and rs.txt typing")
     assert stats["comparison_mode"] is True
     assert {s["source"] for s in sources} >= {"py.txt", "rs.txt"}
 

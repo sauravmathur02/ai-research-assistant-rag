@@ -11,7 +11,7 @@ Responsibilities kept in one place so callers stay simple:
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import hashlib
 import logging
 import re
@@ -27,12 +27,31 @@ logger = logging.getLogger("ara.llm")
 _PLACEHOLDER_VALUES = {"your_gemini_api_key_here", "your_api_key", "your_key", "changeme", "none", "null"}
 
 COMPARISON_KEYWORDS = {
-    "compare", "comparison", "contrast", "differ", "difference", "differences", "different",
-    "relate", "relationship", "relationships", "similar", "similarities", "similarity", "versus", "vs",
+    "compare",
+    "comparison",
+    "contrast",
+    "differ",
+    "difference",
+    "differences",
+    "different",
+    "relate",
+    "relationship",
+    "relationships",
+    "similar",
+    "similarities",
+    "similarity",
+    "versus",
+    "vs",
 }
 COMPARISON_PHRASES = (
-    "different from", "relate to", "relates to", "in contrast", "as opposed to",
-    "match up", "comparison of", "pros and cons",
+    "different from",
+    "relate to",
+    "relates to",
+    "in contrast",
+    "as opposed to",
+    "match up",
+    "comparison of",
+    "pros and cons",
 )
 
 
@@ -137,7 +156,7 @@ def _call_provider(prompt: str, purpose: str) -> str:
         raise LLMUnavailableError("GEMINI_API_KEY is not configured.")
     from google.genai import types
 
-    response = _gemini_client(api_key).models.generate_content(  # type: ignore[attr-defined]
+    response = _gemini_client(api_key).models.generate_content(
         model=settings.gemini_model,
         contents=prompt,
         config=types.GenerateContentConfig(temperature=0.2),
@@ -152,15 +171,14 @@ def _stream_provider(prompt: str, purpose: str) -> Iterator[str]:
     settings = get_settings()
     if settings.llm_provider == "fake":
         full = _fake_response(prompt, purpose)
-        for piece in re.findall(r"\S+\s*", full):
-            yield piece
+        yield from re.findall(r"\S+\s*", full)
         return
     api_key = get_api_key()
     if not api_key:
         raise LLMUnavailableError("GEMINI_API_KEY is not configured.")
     from google.genai import types
 
-    stream = _gemini_client(api_key).models.generate_content_stream(  # type: ignore[attr-defined]
+    stream = _gemini_client(api_key).models.generate_content_stream(
         model=settings.gemini_model,
         contents=prompt,
         config=types.GenerateContentConfig(temperature=0.2),
@@ -180,12 +198,10 @@ def _cache_get(key: str) -> str | None:
     from src.db import session_scope
     from src.models import LLMCacheEntry
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=get_settings().llm_cache_ttl_hours)
+    cutoff = datetime.now(UTC) - timedelta(hours=get_settings().llm_cache_ttl_hours)
     try:
         with session_scope() as s:
-            value = s.scalar(
-                select(LLMCacheEntry.response).where(LLMCacheEntry.key == key, LLMCacheEntry.created_at > cutoff)
-            )
+            value = s.scalar(select(LLMCacheEntry.response).where(LLMCacheEntry.key == key, LLMCacheEntry.created_at > cutoff))
             if value is not None:
                 s.execute(update(LLMCacheEntry).where(LLMCacheEntry.key == key).values(hits=LLMCacheEntry.hits + 1))
             return value
@@ -203,7 +219,7 @@ def _cache_put(key: str, response: str) -> None:
     try:
         with session_scope() as s:
             stmt = insert(LLMCacheEntry).values(
-                key=key, model=get_settings().gemini_model, response=response, hits=0, created_at=datetime.now(timezone.utc)
+                key=key, model=get_settings().gemini_model, response=response, hits=0, created_at=datetime.now(UTC)
             )
             s.execute(
                 stmt.on_conflict_do_update(

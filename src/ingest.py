@@ -29,9 +29,7 @@ def ingest_document_with_status(user_id: str, file, skip_duplicates: bool = True
     if not chunks:
         raise ValueError(f"Could not split '{source_name}' into non-empty chunks.")
     if len(chunks) > MAX_CHUNKS_PER_DOCUMENT:
-        raise ValueError(
-            f"'{source_name}' is too large for the demo ({len(chunks)} chunks; limit {MAX_CHUNKS_PER_DOCUMENT})."
-        )
+        raise ValueError(f"'{source_name}' is too large for the demo ({len(chunks)} chunks; limit {MAX_CHUNKS_PER_DOCUMENT}).")
 
     embeddings = create_embeddings(chunks)
     store_chunks(

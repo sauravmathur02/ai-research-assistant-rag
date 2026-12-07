@@ -1,10 +1,10 @@
 """Tenant-scoped persistence for chat sessions, messages, agent traces, datasets, and analytics."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import delete, func, select
 
-from src.db import session_scope
+from src.db import affected_rows, session_scope
 from src.models import AgentRun, ChatSession, Dataset, Message, WorkspaceDatabase
 
 DEFAULT_SESSION_TITLE = "New Research Session"
@@ -15,7 +15,7 @@ def _iso(dt: datetime | None) -> str | None:
 
 
 def _session_dict(sess: ChatSession, message_count: int | None = None) -> dict:
-    out = {
+    out: dict[str, object] = {
         "id": sess.id,
         "title": sess.title,
         "created_at": _iso(sess.created_at),
@@ -56,7 +56,7 @@ def get_session(user_id: str, session_id: str) -> dict | None:
 def delete_session(user_id: str, session_id: str) -> bool:
     with session_scope() as s:
         res = s.execute(delete(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user_id))
-        return (res.rowcount or 0) > 0
+        return affected_rows(res) > 0
 
 
 def _message_dict(m: Message) -> dict:
@@ -103,7 +103,7 @@ def save_chat_turn(
     generation_time: float = 0.0,
 ) -> int | None:
     """Persist a Q&A turn. Returns None if session_id belongs to another tenant."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     trace = agent_trace or []
     with session_scope() as s:
         sess = s.get(ChatSession, session_id)
@@ -193,7 +193,14 @@ def get_analytics_summary(user_id: str) -> dict:
             .order_by(func.count(AgentRun.id).desc())
         ).all()
         recent = s.execute(
-            select(Message.id, Message.session_id, Message.question, Message.retrieval_time, Message.generation_time, Message.created_at)
+            select(
+                Message.id,
+                Message.session_id,
+                Message.question,
+                Message.retrieval_time,
+                Message.generation_time,
+                Message.created_at,
+            )
             .where(Message.user_id == user_id)
             .order_by(Message.id.desc())
             .limit(8)
@@ -229,8 +236,9 @@ def export_system_rows(user_id: str, limit: int = 500) -> dict[str, tuple[list[s
 
     with session_scope() as s:
         docs = s.execute(
-            select(Document.source_name, Document.file_type, Document.chunk_count, Document.size_bytes, Document.uploaded_at)
-            .where(Document.user_id == user_id)
+            select(
+                Document.source_name, Document.file_type, Document.chunk_count, Document.size_bytes, Document.uploaded_at
+            ).where(Document.user_id == user_id)
         ).all()
         sessions = s.execute(
             select(ChatSession.id, ChatSession.title, ChatSession.created_at, ChatSession.updated_at).where(
@@ -239,8 +247,13 @@ def export_system_rows(user_id: str, limit: int = 500) -> dict[str, tuple[list[s
         ).all()
         messages = s.execute(
             select(
-                Message.id, Message.session_id, Message.question, Message.answer,
-                Message.retrieval_time, Message.generation_time, Message.created_at,
+                Message.id,
+                Message.session_id,
+                Message.question,
+                Message.answer,
+                Message.retrieval_time,
+                Message.generation_time,
+                Message.created_at,
             )
             .where(Message.user_id == user_id)
             .order_by(Message.id.desc())
@@ -248,8 +261,14 @@ def export_system_rows(user_id: str, limit: int = 500) -> dict[str, tuple[list[s
         ).all()
         runs = s.execute(
             select(
-                AgentRun.id, AgentRun.message_id, AgentRun.agent_name, AgentRun.step_order,
-                AgentRun.status, AgentRun.latency_ms, AgentRun.summary, AgentRun.created_at,
+                AgentRun.id,
+                AgentRun.message_id,
+                AgentRun.agent_name,
+                AgentRun.step_order,
+                AgentRun.status,
+                AgentRun.latency_ms,
+                AgentRun.summary,
+                AgentRun.created_at,
             )
             .where(AgentRun.user_id == user_id)
             .order_by(AgentRun.id.desc())

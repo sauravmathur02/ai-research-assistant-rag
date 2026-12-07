@@ -10,7 +10,7 @@ import re
 
 from sqlalchemy import delete, func, select, text
 
-from src.db import session_scope
+from src.db import affected_rows, session_scope
 from src.models import Chunk, Document
 
 logger = logging.getLogger("ara.vector_store")
@@ -57,7 +57,7 @@ def store_chunks(
                 content=chunk,
                 embedding=emb,
             )
-            for i, (chunk, emb) in enumerate(zip(chunks, embeddings))
+            for i, (chunk, emb) in enumerate(zip(chunks, embeddings, strict=True))
         )
         return doc.id
 
@@ -67,9 +67,7 @@ def find_document_by_hash(user_id: str, content_hash: str) -> str | None:
         return None
     with session_scope() as s:
         return s.scalar(
-            select(Document.source_name)
-            .where(Document.user_id == user_id, Document.content_hash == content_hash)
-            .limit(1)
+            select(Document.source_name).where(Document.user_id == user_id, Document.content_hash == content_hash).limit(1)
         )
 
 
@@ -83,14 +81,11 @@ def search(user_id: str, query_embedding: list[float], k: int = 5, targeted_docs
     with session_scope() as s:
         rows = s.execute(stmt).all()
     return [
-        {"source": r.source_name, "chunk_index": r.chunk_index, "content": r.content, "distance": float(r.distance)}
-        for r in rows
+        {"source": r.source_name, "chunk_index": r.chunk_index, "content": r.content, "distance": float(r.distance)} for r in rows
     ]
 
 
-def keyword_candidates(
-    user_id: str, terms: list[str], targeted_docs: list[str] | None = None, limit: int = 200
-) -> list[dict]:
+def keyword_candidates(user_id: str, terms: list[str], targeted_docs: list[str] | None = None, limit: int = 200) -> list[dict]:
     """Full-text candidate retrieval (GIN-indexed tsvector) for keyword search mode."""
     safe_terms = [t for t in (re.sub(r"[^\w]", "", term) for term in terms) if t]
     if not safe_terms:
@@ -113,7 +108,7 @@ def keyword_candidates(
 def delete_document(user_id: str, source_name: str) -> bool:
     with session_scope() as s:
         res = s.execute(delete(Document).where(Document.user_id == user_id, Document.source_name == source_name))
-        return (res.rowcount or 0) > 0
+        return affected_rows(res) > 0
 
 
 def reset_collection(user_id: str) -> None:

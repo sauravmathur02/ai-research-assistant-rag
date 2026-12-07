@@ -29,10 +29,16 @@ LLM_LATENCY = Histogram(
     "ara_llm_call_duration_seconds", "LLM call latency", ["purpose"], buckets=(0.1, 0.25, 0.5, 1, 2, 4, 8, 16, 32)
 )
 AGENT_STEP_LATENCY = Histogram(
-    "ara_agent_step_duration_seconds", "LangGraph node latency", ["agent"], buckets=(0.005, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10)
+    "ara_agent_step_duration_seconds",
+    "LangGraph node latency",
+    ["agent"],
+    buckets=(0.005, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10),
 )
 RETRIEVAL_LATENCY = Histogram(
-    "ara_retrieval_duration_seconds", "Vector/keyword retrieval latency", ["mode"], buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2)
+    "ara_retrieval_duration_seconds",
+    "Vector/keyword retrieval latency",
+    ["mode"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2),
 )
 QUOTA_REJECTIONS = Counter("ara_quota_rejections_total", "Requests rejected by quotas/rate limits", ["kind"])
 DOCUMENTS_INGESTED = Counter("ara_documents_ingested_total", "Documents ingested", ["kind", "status"])
@@ -91,7 +97,6 @@ def init_sentry() -> None:
         environment=settings.environment,
         release=settings.app_version,
         traces_sample_rate=0.1,
-        send_default_pii=False,
     )
 
 
@@ -154,7 +159,7 @@ def flush_tracing() -> None:
     if client is not None:
         try:
             client.flush()
-        except Exception:
+        except Exception:  # noqa: S110 - tracing flush must never fail a shutdown
             pass
 
 

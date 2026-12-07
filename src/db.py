@@ -62,3 +62,8 @@ def ping() -> bool:
         return True
     except Exception:
         return False
+
+
+def affected_rows(result: object) -> int:
+    """Row count of a DML result (typed helper; SQLAlchemy's Result stub lacks rowcount)."""
+    return int(getattr(result, "rowcount", 0) or 0)

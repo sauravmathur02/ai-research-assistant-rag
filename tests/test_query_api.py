@@ -48,7 +48,9 @@ def test_multi_agent_query_persists_session_and_analytics(client, auth_headers):
 
 def test_single_pass_rag_mode(client, auth_headers):
     _upload(client, auth_headers)
-    res = client.post("/api/query", json={"question": "What typing does Rust use?", "use_multi_agent": False}, headers=auth_headers)
+    res = client.post(
+        "/api/query", json={"question": "What typing does Rust use?", "use_multi_agent": False}, headers=auth_headers
+    )
     assert res.status_code == 200
     assert res.json()["sources"]
 

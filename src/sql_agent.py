@@ -9,7 +9,7 @@ User SQL therefore never reaches the shared Postgres database.
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import logging
 import os
 from pathlib import Path
@@ -36,6 +36,7 @@ _DISALLOWED_SQL_KEYWORDS = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|LOAD_EXTENSION)\b",
     re.IGNORECASE,
 )
+
 
 def sanitize_table_name(source_name: str, subtable: str | None = None) -> str:
     """Create a deterministic, SQLite-safe ds_* table identifier."""
@@ -84,7 +85,7 @@ def _df_to_table(conn: sqlite3.Connection, df: pd.DataFrame, table_name: str) ->
     df.columns = _normalize_column_names(df.columns)
     df.to_sql(table_name, conn, if_exists="replace", index=False)
     info = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
-    return [{"name": row[1], "type": row[2] or "TEXT"} for row in info], int(len(df))
+    return [{"name": row[1], "type": row[2] or "TEXT"} for row in info], len(df)
 
 
 def _read_uploaded_tables(file, name: str, ext: str) -> list[tuple[str, pd.DataFrame]]:
@@ -165,10 +166,10 @@ def ingest_structured_file(user_id: str, file, max_workspace_bytes: int = 20 * 1
         ws.sqlite_blob = blob
         ws.size_bytes = len(blob)
         ws.version += 1
-        ws.updated_at = datetime.now(timezone.utc)
+        ws.updated_at = datetime.now(UTC)
 
         for meta in ingested:
-            stmt = insert(Dataset).values(user_id=user_id, **meta, uploaded_at=datetime.now(timezone.utc))
+            stmt = insert(Dataset).values(user_id=user_id, **meta, uploaded_at=datetime.now(UTC))
             s.execute(
                 stmt.on_conflict_do_update(
                     constraint="uq_datasets_user_table",
@@ -239,6 +240,7 @@ def _sandbox(user_id: str) -> Iterator[sqlite3.Connection]:
     finally:
         _remove(path)
 
+
 def validate_read_only_sql(sql: str, max_rows: int = 100) -> str:
     """Validate that sql is a single read-only SELECT/WITH statement and cap row count."""
     cleaned = sql.strip()
@@ -302,9 +304,7 @@ def execute_read_only_sql(user_id: str, sql: str) -> dict:
 
 def _schema_from_conn(conn: sqlite3.Connection, dataset_names: set[str]) -> list[dict]:
     tables_out = []
-    rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-    ).fetchall()
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()
     for row in rows:
         tname = row["name"]
         safe_t = tname.replace('"', '""')
@@ -325,6 +325,7 @@ def get_sql_schema_summary(user_id: str) -> list[dict]:
     dataset_names = {d["table_name"] for d in list_datasets(user_id)}
     with _sandbox(user_id) as conn:
         return _schema_from_conn(conn, dataset_names)
+
 
 def _heuristic_sql_for_question(question: str, schema: list[dict]) -> str:
     q = question.lower()
@@ -350,7 +351,9 @@ def _heuristic_sql_for_question(question: str, schema: list[dict]) -> str:
             "FROM agent_runs GROUP BY agent_name ORDER BY runs DESC"
         )
     if any(k in q for k in ("message", "history", "recent queries", "questions asked")):
-        return "SELECT id, session_id, question, retrieval_time, generation_time, created_at FROM messages ORDER BY id DESC LIMIT 20"
+        return (
+            "SELECT id, session_id, question, retrieval_time, generation_time, created_at FROM messages ORDER BY id DESC LIMIT 20"
+        )
     if dataset_tables and any(k in q for k in ("row", "rows", "data", "csv", "sqlite", "sql")):
         return f'SELECT * FROM "{dataset_tables[0]}" LIMIT 25'
 

@@ -65,7 +65,9 @@ def test_logout_revokes_refresh_token(client):
 
 def test_guest_upgrade_keeps_workspace(client):
     headers = guest_headers(client)
-    client.post("/api/documents/upload", files=[("files", ("notes.txt", b"Guest research notes.", "text/plain"))], headers=headers)
+    client.post(
+        "/api/documents/upload", files=[("files", ("notes.txt", b"Guest research notes.", "text/plain"))], headers=headers
+    )
     upgraded = _register(client, email="guest@example.com", headers=headers)
     assert upgraded.status_code == 200
     assert upgraded.json()["user"]["is_guest"] is False

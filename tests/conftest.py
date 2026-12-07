@@ -15,14 +15,14 @@ os.environ["TURNSTILE_SECRET"] = ""
 os.environ["SENTRY_DSN"] = ""
 os.environ["LANGFUSE_PUBLIC_KEY"] = ""
 
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from sqlalchemy import text  # noqa: E402
+import numpy as np
+import pytest
+from sqlalchemy import text
 
-from src import embedding  # noqa: E402
-from src.config import get_settings  # noqa: E402
-from src.db import get_engine, session_scope  # noqa: E402
-from src.models import Base, User  # noqa: E402
+from src import embedding
+from src.config import get_settings
+from src.db import get_engine, session_scope
+from src.models import Base, User
 
 
 class HashingEmbedder:
@@ -49,8 +49,9 @@ class NamedBytesIO(io.BytesIO):
 
 @pytest.fixture(scope="session", autouse=True)
 def _database():
-    from alembic import command
     from alembic.config import Config
+
+    from alembic import command
 
     command.upgrade(Config("alembic.ini"), "head")
     yield

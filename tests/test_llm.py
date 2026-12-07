@@ -108,5 +108,7 @@ def test_query_routing_parses_names_and_all(monkeypatch):
     docs = ["all_hands.txt", "resume.pdf", "paper.docx"]
     monkeypatch.setattr(llm, "generate_text", lambda p, purpose="generic", use_cache=True: "ALL")
     assert llm.analyze_query_routing("summarise everything", docs) == []
-    monkeypatch.setattr(llm, "generate_text", lambda p, purpose="generic", use_cache=True: '"resume.pdf", all_hands.txt, unknown.txt')
+    monkeypatch.setattr(
+        llm, "generate_text", lambda p, purpose="generic", use_cache=True: '"resume.pdf", all_hands.txt, unknown.txt'
+    )
     assert llm.analyze_query_routing("my resume and the all hands", docs) == ["resume.pdf", "all_hands.txt"]

@@ -21,9 +21,9 @@ def test_metrics_endpoint_and_token(client, monkeypatch):
     assert 'ara_http_requests_total{method="GET",route="/api/health",status="200"}' in body
     monkeypatch.setenv("METRICS_TOKEN", "s3cret")
     get_settings.cache_clear()
-    import api
     from fastapi.testclient import TestClient
 
+    import api
     from src.api.app import create_app
 
     with TestClient(create_app()) as c:
@@ -40,7 +40,11 @@ def test_unknown_api_route_is_404_and_root_serves_something(client):
 def test_cors_preflight(client):
     res = client.options(
         "/api/documents",
-        headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"},
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization",
+        },
     )
     assert res.headers["access-control-allow-origin"] == "http://localhost:5173"
     evil = client.options("/api/documents", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"})

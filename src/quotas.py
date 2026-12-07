@@ -5,11 +5,11 @@ Each check is a single atomic ``INSERT ... ON CONFLICT DO UPDATE ... RETURNING``
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, select, text
 
-from src.db import session_scope
+from src.db import affected_rows, session_scope
 from src.models import RateCounter
 from src.observability import QUOTA_REJECTIONS
 
@@ -29,7 +29,7 @@ class Window:
 
     def start(self, now: datetime) -> datetime:
         epoch = int(now.timestamp())
-        return datetime.fromtimestamp(epoch - epoch % self.seconds, tz=timezone.utc)
+        return datetime.fromtimestamp(epoch - epoch % self.seconds, tz=UTC)
 
 
 MINUTE = Window(60)
@@ -47,7 +47,7 @@ _UPSERT = text(
 
 def hit(key: str, window: Window, limit: int, kind: str, amount: int = 1, message: str | None = None) -> int:
     """Increment the counter for key in the current window; raise QuotaExceeded past limit."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     window_start = window.start(now)
     expires_at = window_start + timedelta(seconds=window.seconds * 2)
     with session_scope() as s:
@@ -67,15 +67,13 @@ def hit(key: str, window: Window, limit: int, kind: str, amount: int = 1, messag
 
 
 def current(key: str, window: Window) -> int:
-    window_start = window.start(datetime.now(timezone.utc))
+    window_start = window.start(datetime.now(UTC))
     with session_scope() as s:
-        value = s.scalar(
-            select(RateCounter.count).where(RateCounter.key == key, RateCounter.window_start == window_start)
-        )
+        value = s.scalar(select(RateCounter.count).where(RateCounter.key == key, RateCounter.window_start == window_start))
     return int(value or 0)
 
 
 def purge_expired() -> int:
     with session_scope() as s:
-        res = s.execute(delete(RateCounter).where(RateCounter.expires_at < datetime.now(timezone.utc)))
-        return res.rowcount or 0
+        res = s.execute(delete(RateCounter).where(RateCounter.expires_at < datetime.now(UTC)))
+        return affected_rows(res)

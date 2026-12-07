@@ -1,6 +1,6 @@
 """Demo workspace seeding and periodic maintenance (expired guests, caches, counters)."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import hashlib
 import io
 import logging
@@ -9,7 +9,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 
 from src.config import get_settings
-from src.db import session_scope
+from src.db import affected_rows, session_scope
 from src.models import Dataset, LLMCacheEntry, RefreshToken, User, WorkspaceDatabase
 from src.quotas import purge_expired
 
@@ -100,17 +100,16 @@ def seed_workspace_from_template(user_id: str) -> None:
 
 def run_maintenance() -> dict:
     """Delete expired guests (cascades to all their data) and purge stale caches/counters."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     settings = get_settings()
     with session_scope() as s:
-        guests = s.execute(
-            delete(User).where(User.is_guest.is_(True), User.expires_at.is_not(None), User.expires_at < now)
-        ).rowcount
-        tokens = s.execute(delete(RefreshToken).where(RefreshToken.expires_at < now)).rowcount
-        cache = s.execute(
-            delete(LLMCacheEntry).where(LLMCacheEntry.created_at < now - timedelta(hours=settings.llm_cache_ttl_hours))
-        ).rowcount
+        guests = affected_rows(
+            s.execute(delete(User).where(User.is_guest.is_(True), User.expires_at.is_not(None), User.expires_at < now))
+        )
+        tokens = affected_rows(s.execute(delete(RefreshToken).where(RefreshToken.expires_at < now)))
+        cache_cutoff = now - timedelta(hours=settings.llm_cache_ttl_hours)
+        cache = affected_rows(s.execute(delete(LLMCacheEntry).where(LLMCacheEntry.created_at < cache_cutoff)))
     counters = purge_expired()
-    result = {"expired_guests": guests or 0, "expired_tokens": tokens or 0, "cache_entries": cache or 0, "counters": counters}
+    result = {"expired_guests": guests, "expired_tokens": tokens, "cache_entries": cache, "counters": counters}
     logger.info("Maintenance complete: %s", result)
     return result

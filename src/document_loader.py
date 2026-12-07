@@ -1,6 +1,7 @@
 import os
-from pypdf import PdfReader
+
 from docx import Document
+from pypdf import PdfReader
 
 
 def extract_text(file) -> str:

@@ -194,7 +194,16 @@ async def upload_documents(principal: CurrentUser, files: list[UploadFile] = Fil
             DOCUMENTS_INGESTED.labels(kind=item["kind"], status=item["status"]).inc()
         except Exception as exc:
             DOCUMENTS_INGESTED.labels(kind="unknown", status="error").inc()
-            item = {"name": name, "kind": "unknown", "status": "error", "chunks": 0, "rows": 0, "tables": [], "duplicate_of": None, "error": str(exc)}
+            item = {
+                "name": name,
+                "kind": "unknown",
+                "status": "error",
+                "chunks": 0,
+                "rows": 0,
+                "tables": [],
+                "duplicate_of": None,
+                "error": str(exc),
+            }
         results.append(item)
 
     payload = await run_in_threadpool(documents_payload, principal.user_id)

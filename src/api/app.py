@@ -118,7 +118,12 @@ def create_app() -> FastAPI:
                     request.url.path,
                     status,
                     elapsed * 1000,
-                    extra={"method": request.method, "path": request.url.path, "status": status, "duration_ms": round(elapsed * 1000, 1)},
+                    extra={
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status": status,
+                        "duration_ms": round(elapsed * 1000, 1),
+                    },
                 )
             request_id_var.reset(token)
         response.headers["X-Request-ID"] = rid

@@ -21,10 +21,42 @@ logger = logging.getLogger("ara.rag")
 def compute_keyword_overlap(query: str, text: str) -> float:
     """Compute fraction of non-stopword query tokens present in text."""
     stop_words = {
-        "what", "is", "are", "the", "a", "an", "and", "or", "in", "on", "at",
-        "to", "for", "with", "of", "about", "its", "it", "my", "your", "his",
-        "her", "their", "this", "that", "these", "those", "how", "why", "where",
-        "who", "when", "which", "compare", "difference", "between",
+        "what",
+        "is",
+        "are",
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "with",
+        "of",
+        "about",
+        "its",
+        "it",
+        "my",
+        "your",
+        "his",
+        "her",
+        "their",
+        "this",
+        "that",
+        "these",
+        "those",
+        "how",
+        "why",
+        "where",
+        "who",
+        "when",
+        "which",
+        "compare",
+        "difference",
+        "between",
     }
 
     query_tokens = set(re.findall(r"\b\w+\b", query.lower())) - stop_words
@@ -80,9 +112,7 @@ def _distance_to_similarity(distance: float | None, metric: str) -> float:
     """Convert ChromaDB distance to a [0, 1] similarity score based on the collection metric."""
     if distance is None:
         return 0.0
-    if metric == "cosine":
-        similarity = 1.0 - distance
-    elif metric == "ip":
+    if metric == "cosine" or metric == "ip":
         similarity = 1.0 - distance
     else:
         similarity = 1.0 - (distance / 2.0)
@@ -124,18 +154,20 @@ def retrieve_relevant_chunks(
         similarity = _distance_to_similarity(hit.get("distance"), distance_metric)
         keyword_score = compute_keyword_overlap(standalone_question, hit["content"])
         alpha = 0.4
-        candidates.append({
-            "source": hit["source"],
-            "chunk_index": hit["chunk_index"],
-            "content": hit["content"],
-            "similarity": int(similarity * 100),
-            "combined_score": similarity * (1.0 - alpha) + keyword_score * alpha,
-        })
+        candidates.append(
+            {
+                "source": hit["source"],
+                "chunk_index": hit["chunk_index"],
+                "content": hit["content"],
+                "similarity": int(similarity * 100),
+                "combined_score": similarity * (1.0 - alpha) + keyword_score * alpha,
+            }
+        )
 
     if get_settings().reranker_enabled and candidates:
         try:
             scores = rerank_scores(standalone_question, [c["content"] for c in candidates])
-            for cand, score in zip(candidates, scores):
+            for cand, score in zip(candidates, scores, strict=True):
                 cand["rerank_score"] = round(score, 4)
                 cand["combined_score"] = 0.7 * score + 0.3 * cand["combined_score"]
         except Exception as e:
@@ -176,6 +208,7 @@ def retrieve_relevant_chunks(
         for cand in top_candidates
     ]
     return sources, retrieval_time
+
 
 def format_sources_context(sources: list[dict]) -> str:
     """Format source chunk dicts into numbered context segments for LLM prompting."""
@@ -283,7 +316,7 @@ def ask_question(user_id: str, question: str, chat_history=None, force_compariso
     generation_time = time.perf_counter() - start_generation
 
     contributing_docs = extract_cited_documents(answer)
-    chunks_per_doc = {}
+    chunks_per_doc: dict[str, int] = {}
     for src_item in sources:
         src = src_item["source"]
         chunks_per_doc[src] = chunks_per_doc.get(src, 0) + 1

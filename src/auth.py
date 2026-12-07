@@ -5,7 +5,7 @@ token; presenting an already-rotated token revokes the whole token family (theft
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import hashlib
 import logging
 import secrets
@@ -62,7 +62,7 @@ def _sha256(value: str) -> str:
 
 def create_access_token(user_id: str, is_guest: bool) -> str:
     settings = get_settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payload = {
         "sub": user_id,
         "guest": is_guest,

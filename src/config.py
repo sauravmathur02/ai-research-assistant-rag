@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     db_max_overflow: int = 5
 
     # --- Auth ------------------------------------------------------------
-    jwt_secret: str = "dev-only-change-me-dev-only-change-me"
+    jwt_secret: str = "dev-only-change-me-dev-only-change-me"  # noqa: S105 - rejected in production
     jwt_issuer: str = "ai-research-assistant"
     access_token_minutes: int = 15
     refresh_token_days: int = 14

@@ -1,6 +1,7 @@
 import logging
 import re
 import time
+
 from ddgs import DDGS
 
 from src.embedding import create_embeddings
@@ -11,10 +12,42 @@ from src.vector_store import get_distance_metric, keyword_candidates, search
 logger = logging.getLogger("ara.search")
 
 _STOP_WORDS = {
-    "what", "is", "are", "the", "a", "an", "and", "or", "in", "on", "at",
-    "to", "for", "with", "of", "about", "its", "it", "my", "your", "his",
-    "her", "their", "this", "that", "these", "those", "how", "why", "where",
-    "who", "when", "which", "compare", "difference", "between",
+    "what",
+    "is",
+    "are",
+    "the",
+    "a",
+    "an",
+    "and",
+    "or",
+    "in",
+    "on",
+    "at",
+    "to",
+    "for",
+    "with",
+    "of",
+    "about",
+    "its",
+    "it",
+    "my",
+    "your",
+    "his",
+    "her",
+    "their",
+    "this",
+    "that",
+    "these",
+    "those",
+    "how",
+    "why",
+    "where",
+    "who",
+    "when",
+    "which",
+    "compare",
+    "difference",
+    "between",
 }
 
 

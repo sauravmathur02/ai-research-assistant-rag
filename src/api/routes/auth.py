@@ -89,7 +89,12 @@ def login(body: LoginRequest, request: Request) -> TokenResponse:
 def refresh(body: RefreshRequest, request: Request) -> dict:
     _throttle(request, "refresh")
     pair = auth.rotate_refresh_token(body.refresh_token)
-    return {"access_token": pair.access_token, "refresh_token": pair.refresh_token, "token_type": "bearer", "expires_in": pair.expires_in}
+    return {
+        "access_token": pair.access_token,
+        "refresh_token": pair.refresh_token,
+        "token_type": "bearer",
+        "expires_in": pair.expires_in,
+    }
 
 
 @router.post("/logout")

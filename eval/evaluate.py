@@ -1,383 +1,249 @@
-import os
-import re
-import sys
+"""Retrieval and generation evaluation harness.
+
+Usage:
+    python -m eval.evaluate                         # retrieval metrics for all configs
+    python -m eval.evaluate --generation            # also score answers (needs GEMINI_API_KEY)
+    python -m eval.evaluate --min-hit-at-5 0.85 --min-mrr 0.7   # CI quality gate (exit 1 on regression)
+
+Retrieval metrics are computed against a labelled dataset (eval/dataset.json) over the demo
+corpus (sample_data/). Each run uses a throwaway tenant that is deleted afterwards.
+"""
+
+import argparse
+from dataclasses import dataclass
+from datetime import UTC, datetime
 import json
+import os
+from pathlib import Path
+import re
+import statistics
+import sys
 import time
-import logging
 
-os.environ["CHROMA_DB_PATH"] = "./chroma_db_eval"
-os.environ["CHROMA_COLLECTION_NAME"] = "eval_documents"
+from src.config import get_settings
+from src.db import session_scope
+from src.models import User
+from src.workspace import SAMPLE_DIR, _NamedBytesIO
 
-logging.basicConfig(level=logging.ERROR)
-
-from src.chunker import chunk_text
-from src.embedding import create_embeddings
-from src.vector_store import store_chunks, reset_collection
-from src.rag import ask_question
-
-BENCHMARK = [
-    {
-        "doc_name": "rag_overview.txt",
-        "doc_text": (
-            "Retrieval-Augmented Generation (RAG) is an AI framework that enhances "
-            "large language model (LLM) responses by grounding them in retrieved "
-            "external documents. The pipeline consists of three stages: ingestion "
-            "(chunking and embedding documents into a vector store), retrieval "
-            "(fetching the most relevant chunks via semantic search), and generation "
-            "(prompting the LLM with retrieved context to produce a grounded answer). "
-            "RAG reduces hallucination by ensuring the model cites real source material."
-        ),
-        "question": "What is RAG and what are its main stages?",
-        "expected_keywords": ["retrieval", "generation", "ingestion", "vector", "hallucination"],
-    },
-    {
-        "doc_name": "embeddings_guide.txt",
-        "doc_text": (
-            "Text embeddings are dense vector representations of text that capture "
-            "semantic meaning. Sentence-Transformers models like all-MiniLM-L6-v2 "
-            "encode text into 384-dimensional vectors. Cosine similarity between "
-            "these vectors measures semantic closeness. Embeddings enable semantic "
-            "search, where queries retrieve conceptually similar documents even "
-            "without exact keyword matches."
-        ),
-        "question": "How do text embeddings enable semantic search?",
-        "expected_keywords": ["vector", "semantic", "cosine", "similarity", "sentence"],
-    },
-    {
-        "doc_name": "chromadb_intro.txt",
-        "doc_text": (
-            "ChromaDB is an open-source, embedded vector database designed for "
-            "AI applications. It stores document chunks alongside their vector "
-            "embeddings and metadata. ChromaDB supports filtering queries by "
-            "metadata fields such as source filename. Its PersistentClient stores "
-            "the index on disk, ensuring data survives application restarts. "
-            "ChromaDB uses approximate nearest-neighbour (ANN) search for fast retrieval."
-        ),
-        "question": "What is ChromaDB and why is it used in RAG systems?",
-        "expected_keywords": ["chromadb", "vector", "embeddings", "metadata", "persistent"],
-    },
-    {
-        "doc_name": "chunking_strategy.txt",
-        "doc_text": (
-            "Text chunking splits long documents into smaller, overlapping segments "
-            "before embedding. A chunk size of 600 characters with 120-character "
-            "overlap is commonly used. Overlap ensures that context spanning chunk "
-            "boundaries is not lost. RecursiveCharacterTextSplitter from LangChain "
-            "splits on paragraph breaks, newlines, and spaces in order of preference, "
-            "preserving sentence structure wherever possible."
-        ),
-        "question": "What chunking strategy is used and why is overlap important?",
-        "expected_keywords": ["chunk", "overlap", "600", "split", "context"],
-    },
-    {
-        "doc_name": "hybrid_reranking.txt",
-        "doc_text": (
-            "Hybrid reranking combines semantic vector similarity with keyword-based "
-            "Jaccard overlap to score retrieved chunks. The combined score formula is: "
-            "score = 0.6 * semantic_similarity + 0.4 * keyword_overlap. "
-            "Semantic similarity is computed from the L2 distance returned by ChromaDB. "
-            "Keyword overlap counts matching non-stop-word tokens between query and chunk. "
-            "This hybrid approach improves precision over pure vector search alone."
-        ),
-        "question": "How does hybrid reranking work and what are the weights used?",
-        "expected_keywords": ["hybrid", "semantic", "keyword", "0.6", "0.4", "jaccard"],
-    },
-    {
-        "doc_name": "comparison_mode.txt",
-        "doc_text": (
-            "Comparison mode is triggered when the user's query contains comparison "
-            "intent keywords such as 'compare', 'difference', 'versus', or 'contrast'. "
-            "In comparison mode, the system routes the query to all targeted documents, "
-            "increases retrieval depth to 20 chunks, and guarantees at least one chunk "
-            "from each targeted document. The LLM is explicitly instructed to produce "
-            "a structured Markdown table summarising differences and similarities."
-        ),
-        "question": "What happens when comparison mode is activated?",
-        "expected_keywords": ["comparison", "table", "chunks", "documents", "routing"],
-    },
-    {
-        "doc_name": "gemini_api.txt",
-        "doc_text": (
-            "The Google Gemini 2.5 Flash model is used for text generation. The LLM "
-            "receives a structured prompt containing retrieved context segments and the "
-            "user's question. It is instructed to cite sources using the format "
-            "[Source: filename (Chunk N)]. A retry mechanism with exponential backoff "
-            "handles ResourceExhausted (rate limit) errors, retrying up to 3 times "
-            "with delays of 2, 4, and 8 seconds respectively."
-        ),
-        "question": "How does the system handle Gemini API rate limit errors?",
-        "expected_keywords": ["retry", "exponential", "backoff", "rate", "resourceexhausted"],
-    },
-    {
-        "doc_name": "query_memory.txt",
-        "doc_text": (
-            "Query memory allows the assistant to resolve follow-up questions that "
-            "reference prior conversation context. The last 3 exchanges are compiled "
-            "into a history string and sent to Gemini with a rephrasing prompt. "
-            "Gemini returns a standalone question with pronouns resolved, e.g., "
-            "'What is its architecture?' becomes 'What is RAG's architecture?' "
-            "This standalone query is then used for vector retrieval."
-        ),
-        "question": "How does the system resolve follow-up questions with pronouns?",
-        "expected_keywords": ["rephrase", "standalone", "history", "pronouns", "context"],
-    },
-    {
-        "doc_name": "document_formats.txt",
-        "doc_text": (
-            "The document loader supports three file formats: PDF, DOCX, and TXT. "
-            "PDF files are parsed using pypdf's PdfReader, extracting text page by page. "
-            "DOCX files are parsed using python-docx, iterating over paragraphs. "
-            "TXT files are decoded as UTF-8 strings directly. After extraction, the "
-            "raw text is passed to the chunker regardless of the original format."
-        ),
-        "question": "What document formats are supported and how are they parsed?",
-        "expected_keywords": ["pdf", "docx", "txt", "pypdf", "paragraph"],
-    },
-    {
-        "doc_name": "offline_fallback.txt",
-        "doc_text": (
-            "If the Gemini API is unavailable or rate-limited and retries are exhausted, "
-            "the system generates a structured offline fallback response. The fallback "
-            "presents the top retrieved chunks with their source names, chunk indices, "
-            "similarity scores, and 250-character excerpts. This ensures users always "
-            "receive partial answers from retrieved context even without LLM connectivity."
-        ),
-        "question": "What does the system return when the Gemini API is offline?",
-        "expected_keywords": ["fallback", "offline", "chunks", "similarity", "excerpts"],
-    },
-]
+EVAL_DIR = Path(__file__).resolve().parent
+RESULTS_DIR = EVAL_DIR / "results"
+CONFIGS = ("semantic", "hybrid", "hybrid+rerank")
 
 
-def tokenize(text: str) -> set:
-    stop_words = {
-        "the", "a", "an", "is", "are", "was", "were", "be", "been",
-        "and", "or", "in", "on", "at", "to", "for", "of", "with",
-        "it", "its", "this", "that", "by", "as", "if", "how", "what",
-        "does", "do", "used", "use", "using", "from", "such", "when",
-    }
-    tokens = set(re.findall(r'\b[a-z0-9]+\b', text.lower()))
-    return tokens - stop_words
+@dataclass
+class RetrievalCase:
+    question: str
+    expected_source: str | None
+    keywords: list[str]
 
 
-def context_relevance(question: str, sources: list) -> float:
-    q_tokens = tokenize(question)
-    if not q_tokens or not sources:
-        return 0.0
-    context_text = " ".join(s["content"] for s in sources)
-    c_tokens = tokenize(context_text)
-    overlap = len(q_tokens & c_tokens)
-    return round(overlap / len(q_tokens), 3)
+def load_dataset(path: Path = EVAL_DIR / "dataset.json") -> list[RetrievalCase]:
+    return [RetrievalCase(**item) for item in json.loads(path.read_text(encoding="utf-8"))]
 
 
-def answer_faithfulness(answer: str, sources: list) -> float:
-    a_tokens = tokenize(answer)
-    if not a_tokens or not sources:
-        return 0.0
-    context_text = " ".join(s["content"] for s in sources)
-    c_tokens = tokenize(context_text)
-    grounded = len(a_tokens & c_tokens)
-    return round(grounded / len(a_tokens), 3)
+# --- Metrics ---------------------------------------------------------------------------
+def reciprocal_rank(ranked_sources: list[str], expected: str) -> float:
+    for i, src in enumerate(ranked_sources, start=1):
+        if src == expected:
+            return 1.0 / i
+    return 0.0
 
 
-def retrieval_recall(sources: list, expected_keywords: list) -> float:
-    if not expected_keywords or not sources:
-        return 0.0
-    context_text = " ".join(s["content"] for s in sources).lower()
-    found = sum(1 for kw in expected_keywords if kw.lower() in context_text)
-    return round(found / len(expected_keywords), 3)
+def hit_at_k(ranked_sources: list[str], expected: str, k: int) -> float:
+    return 1.0 if expected in ranked_sources[:k] else 0.0
 
 
-def setup_benchmark_db(benchmark: list):
-    print("📦  Setting up benchmark vector store...")
-    reset_collection()
-    for entry in benchmark:
-        chunks = chunk_text(entry["doc_text"]) or [entry["doc_text"]]
-        embeddings = create_embeddings(chunks)
-        store_chunks(chunks, embeddings, source_name=entry["doc_name"])
-    print(f"    ✅  {len(benchmark)} documents ingested.\n")
+def keyword_recall(texts: list[str], keywords: list[str]) -> float:
+    if not keywords:
+        return 1.0
+    blob = " ".join(texts).lower()
+    return sum(1 for kw in keywords if kw.lower() in blob) / len(keywords)
 
 
-def run_evaluation(benchmark: list) -> list:
-    results = []
-
-    print("🔬  Running evaluation...\n")
-    print(f"{'#':<4} {'Question':<52} {'CtxRel':>7} {'Faith':>7} {'Recall':>7} {'Latency':>8} {'Mode':>9}")
-    print("─" * 100)
-
-    for i, entry in enumerate(benchmark, start=1):
-        question = entry["question"]
-
-        try:
-            answer, sources, ret_time, gen_time, standalone, stats = ask_question(question)
-            total_latency = ret_time + gen_time
-            fallback_used = bool(
-                stats.get("fallback_used")
-                or answer.startswith("[Warning] **Gemini API Error")
-            )
-
-            ctx_rel = context_relevance(question, sources)
-            faith = 0.0 if fallback_used else answer_faithfulness(answer, sources)
-            recall = retrieval_recall(sources, entry["expected_keywords"])
-
-            result = {
-                "id": i,
-                "question": question,
-                "expected_keywords": entry["expected_keywords"],
-                "answer_excerpt": answer[:200].replace("\n", " "),
-                "sources_retrieved": len(sources),
-                "context_relevance": ctx_rel,
-                "answer_faithfulness": faith,
-                "retrieval_recall": recall,
-                "retrieval_time_s": round(ret_time, 3),
-                "generation_time_s": round(gen_time, 3),
-                "total_latency_s": round(total_latency, 3),
-                "comparison_mode": stats.get("comparison_mode", False),
-                "fallback_used": fallback_used,
-                "standalone_query": standalone,
-                "error": None,
-            }
-
-        except Exception as e:
-            result = {
-                "id": i,
-                "question": question,
-                "error": str(e),
-                "context_relevance": 0.0,
-                "answer_faithfulness": 0.0,
-                "retrieval_recall": 0.0,
-                "total_latency_s": 0.0,
-                "fallback_used": False,
-            }
-
-        results.append(result)
-
-        q_short = question[:50] + ".." if len(question) > 50 else question
-        if result["error"]:
-            print(f"{i:<4} {q_short:<52} {'ERROR':>7} {'ERROR':>7} {'ERROR':>7} {'N/A':>8} {'ERROR':>9}")
-        else:
-            mode_lbl = "FALLBACK" if result["fallback_used"] else "LLM"
-            faith_str = "  N/A  " if result["fallback_used"] else f"{faith:>7.2f}"
-            print(
-                f"{i:<4} {q_short:<52} "
-                f"{ctx_rel:>7.2f} "
-                f"{faith_str} "
-                f"{recall:>7.2f} "
-                f"{total_latency:>7.2f}s "
-                f"{mode_lbl:>9}"
-            )
-
-    return results
+def citation_precision(answer: str, retrieved_sources: list[str]) -> float | None:
+    """Share of [Source: X (Chunk N)] citations that point at a retrieved document."""
+    cited = re.findall(r"\[Source:\s*([^\]]+?)\s*\(Chunk\s*\d+\)\]", answer)
+    if not cited:
+        return None
+    return sum(1 for c in cited if c.strip() in retrieved_sources) / len(cited)
 
 
-def compute_summary(results: list) -> dict:
-    valid = [r for r in results if not r.get("error")]
-    if not valid:
-        return {}
+def is_refusal(answer: str) -> bool:
+    return "cannot find the answer" in answer.lower()
 
-    llm_valid = [r for r in valid if not r.get("fallback_used")]
-    fallback_count = len(valid) - len(llm_valid)
 
-    def avg(items, key):
-        if not items:
-            return 0.0
-        return round(sum(r[key] for r in items) / len(items), 3)
+def summarise(rows: list[dict]) -> dict:
+    answerable = [r for r in rows if r["expected_source"]]
 
+    def mean(key: str, items: list[dict]) -> float:
+        vals = [r[key] for r in items if r.get(key) is not None]
+        return round(statistics.fmean(vals), 4) if vals else 0.0
+
+    latencies = sorted(r["latency_ms"] for r in rows)
     return {
-        "total_questions": len(results),
-        "successful_runs": len(valid),
-        "llm_successful_runs": len(llm_valid),
-        "fallback_runs": fallback_count,
-        "failed_runs": len(results) - len(valid),
-        "avg_context_relevance": avg(valid, "context_relevance"),
-        "avg_answer_faithfulness": avg(llm_valid, "answer_faithfulness") if llm_valid else None,
-        "avg_retrieval_recall": avg(valid, "retrieval_recall"),
-        "avg_total_latency_s": avg(valid, "total_latency_s"),
-        "avg_retrieval_time_s": avg(valid, "retrieval_time_s"),
-        "avg_generation_time_s": avg(valid, "generation_time_s"),
+        "cases": len(rows),
+        "answerable": len(answerable),
+        "hit@1": mean("hit@1", answerable),
+        "hit@3": mean("hit@3", answerable),
+        "hit@5": mean("hit@5", answerable),
+        "mrr": mean("rr", answerable),
+        "keyword_recall@5": mean("keyword_recall", answerable),
+        "p50_latency_ms": round(latencies[len(latencies) // 2], 1) if latencies else 0.0,
+        "p95_latency_ms": round(latencies[int(len(latencies) * 0.95) - 1], 1) if latencies else 0.0,
     }
 
 
-def save_results(results: list, summary: dict):
-    os.makedirs("eval", exist_ok=True)
+# --- Runner ----------------------------------------------------------------------------
+def _setup_tenant() -> str:
+    from src.ingest import ingest_document_with_status
 
-    json_path = "eval/evaluation_results.json"
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump({"summary": summary, "results": results}, f, indent=2, ensure_ascii=False)
-
-    avg_faith = summary.get("avg_answer_faithfulness")
-    faith_display = f"{avg_faith:.3f}" if avg_faith is not None else "N/A (offline fallback)"
-
-    txt_path = "eval/evaluation_summary.txt"
-    with open(txt_path, "w", encoding="utf-8") as f:
-        f.write("=" * 60 + "\n")
-        f.write("  AI Research Assistant — Evaluation Summary\n")
-        f.write("=" * 60 + "\n\n")
-
-        f.write(f"Total Questions Evaluated : {summary.get('total_questions', 0)}\n")
-        f.write(f"Successful Runs           : {summary.get('successful_runs', 0)}\n")
-        f.write(f"LLM-Synthesized Runs      : {summary.get('llm_successful_runs', 0)}\n")
-        f.write(f"Offline Fallback Runs     : {summary.get('fallback_runs', 0)}\n")
-        f.write(f"Failed Runs               : {summary.get('failed_runs', 0)}\n\n")
-
-        f.write("Aggregate Metrics\n")
-        f.write("-" * 40 + "\n")
-        f.write(f"Avg Context Relevance     : {summary.get('avg_context_relevance', 0):.3f}\n")
-        f.write(f"Avg Answer Faithfulness   : {faith_display}\n")
-        f.write(f"Avg Retrieval Recall      : {summary.get('avg_retrieval_recall', 0):.3f}\n")
-        f.write(f"Avg Retrieval Latency     : {summary.get('avg_retrieval_time_s', 0):.3f}s\n")
-        f.write(f"Avg Generation Latency    : {summary.get('avg_generation_time_s', 0):.3f}s\n")
-        f.write(f"Avg End-to-End Latency    : {summary.get('avg_total_latency_s', 0):.3f}s\n\n")
-
-        f.write("Per-Question Breakdown\n")
-        f.write("-" * 40 + "\n")
-        for r in results:
-            f.write(f"\nQ{r['id']}: {r['question']}\n")
-            if r.get("error"):
-                f.write(f"  ERROR: {r['error']}\n")
-            else:
-                faith_line = "N/A (fallback)" if r.get("fallback_used") else f"{r['answer_faithfulness']:.3f}"
-                f.write(f"  Mode                : {'Fallback' if r.get('fallback_used') else 'LLM'}\n")
-                f.write(f"  Context Relevance   : {r['context_relevance']:.3f}\n")
-                f.write(f"  Answer Faithfulness : {faith_line}\n")
-                f.write(f"  Retrieval Recall    : {r['retrieval_recall']:.3f}\n")
-                f.write(f"  Total Latency       : {r['total_latency_s']:.3f}s\n")
-
-    return json_path, txt_path
+    with session_scope() as s:
+        user = User(display_name="eval", is_guest=True)
+        s.add(user)
+        s.flush()
+        user_id = user.id
+    for path in sorted(SAMPLE_DIR.glob("*.txt")):
+        ingest_document_with_status(user_id, _NamedBytesIO(path.read_bytes(), path.name), skip_duplicates=False)
+    return user_id
 
 
-def main():
-    print("\n" + "=" * 60)
-    print("  AI Research Assistant — RAG Evaluation Framework")
-    print("=" * 60 + "\n")
+def _teardown_tenant(user_id: str) -> None:
+    from src.auth import delete_user
 
-    setup_benchmark_db(BENCHMARK)
-    results = run_evaluation(BENCHMARK)
-    summary = compute_summary(results)
+    delete_user(user_id)
 
-    avg_faith = summary.get("avg_answer_faithfulness")
-    faith_display = f"{avg_faith:.3f}" if avg_faith is not None else "N/A (offline fallback)"
 
-    print("\n" + "─" * 100)
-    print("📊  AGGREGATE METRICS")
-    print("─" * 100)
-    print(f"  LLM / Fallback Runs     : {summary.get('llm_successful_runs', 0)} / {summary.get('fallback_runs', 0)}")
-    print(f"  Avg Context Relevance   : {summary.get('avg_context_relevance', 0):.3f}")
-    print(f"  Avg Answer Faithfulness : {faith_display}")
-    print(f"  Avg Retrieval Recall    : {summary.get('avg_retrieval_recall', 0):.3f}")
-    print(f"  Avg Retrieval Latency   : {summary.get('avg_retrieval_time_s', 0):.3f}s")
-    print(f"  Avg Generation Latency  : {summary.get('avg_generation_time_s', 0):.3f}s")
-    print(f"  Avg End-to-End Latency  : {summary.get('avg_total_latency_s', 0):.3f}s")
+def run_retrieval(user_id: str, cases: list[RetrievalCase], config: str) -> list[dict]:
+    from src.rag import retrieve_relevant_chunks
+    from src.search import search_knowledge_base
 
-    json_path, txt_path = save_results(results, summary)
-    print(f"\n✅  Results saved:")
-    print(f"    JSON  → {json_path}")
-    print(f"    Text  → {txt_path}\n")
+    os.environ["RERANKER_ENABLED"] = "true" if config == "hybrid+rerank" else "false"
+    get_settings.cache_clear()
+    rows = []
+    for case in cases:
+        start = time.perf_counter()
+        if config == "semantic":
+            hits = search_knowledge_base(user_id, case.question, mode="semantic", top_k=5)["results"]
+        else:
+            hits, _ = retrieve_relevant_chunks(user_id, case.question)
+        latency_ms = (time.perf_counter() - start) * 1000
+        ranked = [h["source"] for h in hits]
+        row = {
+            "question": case.question,
+            "expected_source": case.expected_source,
+            "ranked_sources": ranked,
+            "latency_ms": round(latency_ms, 1),
+        }
+        if case.expected_source:
+            row |= {
+                "hit@1": hit_at_k(ranked, case.expected_source, 1),
+                "hit@3": hit_at_k(ranked, case.expected_source, 3),
+                "hit@5": hit_at_k(ranked, case.expected_source, 5),
+                "rr": reciprocal_rank(ranked, case.expected_source),
+                "keyword_recall": keyword_recall([h["content"] for h in hits[:5]], case.keywords),
+            }
+        rows.append(row)
+    return rows
 
-    failed = summary.get("failed_runs", 0)
-    if failed > 0:
-        print(f"⚠️  {failed} question(s) failed. Check {json_path} for details.")
-        sys.exit(1)
+
+def run_generation(user_id: str, cases: list[RetrievalCase]) -> dict:
+    from src.rag import ask_question
+
+    rows = []
+    for case in cases:
+        answer, sources, ret_t, gen_t, _q, stats = ask_question(user_id, case.question)
+        retrieved = [s["source"] for s in sources]
+        rows.append(
+            {
+                "question": case.question,
+                "answerable": bool(case.expected_source),
+                "refused": is_refusal(answer),
+                "citation_precision": citation_precision(answer, retrieved),
+                "cited_expected": bool(case.expected_source and f"[Source: {case.expected_source}" in answer),
+                "keyword_recall": keyword_recall([answer], case.keywords) if case.expected_source else None,
+                "fallback_used": stats.get("fallback_used", False),
+                "latency_s": round(ret_t + gen_t, 3),
+            }
+        )
+    ok = [r for r in rows if not r["fallback_used"]]
+    answerable = [r for r in ok if r["answerable"]]
+    unanswerable = [r for r in ok if not r["answerable"]]
+    cps = [r["citation_precision"] for r in answerable if r["citation_precision"] is not None]
+    return {
+        "rows": rows,
+        "summary": {
+            "llm_runs": len(ok),
+            "fallback_runs": len(rows) - len(ok),
+            "citation_precision": round(statistics.fmean(cps), 4) if cps else None,
+            "expected_source_cited": round(statistics.fmean(r["cited_expected"] for r in answerable), 4) if answerable else None,
+            "answer_keyword_recall": round(statistics.fmean(r["keyword_recall"] for r in answerable), 4) if answerable else None,
+            "correct_refusals": round(statistics.fmean(r["refused"] for r in unanswerable), 4) if unanswerable else None,
+            "false_refusals": round(statistics.fmean(r["refused"] for r in answerable), 4) if answerable else None,
+        },
+    }
+
+
+def render_markdown(summaries: dict[str, dict], generation: dict | None) -> str:
+    lines = [
+        f"# Evaluation results ({datetime.now(UTC).strftime('%Y-%m-%d')})",
+        "",
+        "Retrieval over the demo corpus (`sample_data/`), labelled set `eval/dataset.json`.",
+        "",
+        "| Config | Hit@1 | Hit@3 | Hit@5 | MRR | Keyword recall@5 | p50 ms | p95 ms |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for name, s in summaries.items():
+        lines.append(
+            f"| {name} | {s['hit@1']:.2f} | {s['hit@3']:.2f} | {s['hit@5']:.2f} | {s['mrr']:.3f} | "
+            f"{s['keyword_recall@5']:.2f} | {s['p50_latency_ms']} | {s['p95_latency_ms']} |"
+        )
+    if generation:
+        g = generation["summary"]
+        lines += ["", "## Generation", "", "| Metric | Value |", "|---|---|"]
+        lines += [f"| {k} | {v} |" for k, v in g.items()]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--configs", nargs="+", default=list(CONFIGS), choices=CONFIGS)
+    parser.add_argument("--generation", action="store_true", help="Also evaluate generated answers (uses the LLM).")
+    parser.add_argument("--min-hit-at-5", type=float, default=None)
+    parser.add_argument("--min-mrr", type=float, default=None)
+    parser.add_argument("--gate-config", default="hybrid", choices=CONFIGS)
+    args = parser.parse_args(argv)
+
+    cases = load_dataset()
+    user_id = _setup_tenant()
+    try:
+        summaries, details = {}, {}
+        for config in args.configs:
+            rows = run_retrieval(user_id, cases, config)
+            summaries[config] = summarise(rows)
+            details[config] = rows
+            print(f"{config:>14}: {summaries[config]}")
+        generation = run_generation(user_id, cases) if args.generation else None
+    finally:
+        _teardown_tenant(user_id)
+
+    RESULTS_DIR.mkdir(exist_ok=True)
+    (RESULTS_DIR / "latest.json").write_text(
+        json.dumps({"summaries": summaries, "details": details, "generation": generation}, indent=2), encoding="utf-8"
+    )
+    (RESULTS_DIR / "latest.md").write_text(render_markdown(summaries, generation), encoding="utf-8")
+    print(f"Results written to {RESULTS_DIR}")
+
+    gate = summaries.get(args.gate_config)
+    failures = []
+    if gate and args.min_hit_at_5 is not None and gate["hit@5"] < args.min_hit_at_5:
+        failures.append(f"hit@5 {gate['hit@5']} < {args.min_hit_at_5}")
+    if gate and args.min_mrr is not None and gate["mrr"] < args.min_mrr:
+        failures.append(f"MRR {gate['mrr']} < {args.min_mrr}")
+    if failures:
+        print("QUALITY GATE FAILED: " + "; ".join(failures), file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

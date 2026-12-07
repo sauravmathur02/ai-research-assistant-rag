@@ -1,6 +1,6 @@
 """ORM models. Every tenant-owned row carries user_id and cascades on user deletion."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import uuid
 
 from pgvector.sqlalchemy import Vector
@@ -25,7 +25,7 @@ EMBEDDING_DIM = 384  # all-MiniLM-L6-v2
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def new_id() -> str:

@@ -18,4 +18,4 @@ eval/evaluation_results.json
 eval/evaluation_summary.txt
 TECHNICAL_REPORT.md
 frontend/node_modules/
-frontend/dist/
+frontend/dist/eval/results/latest.json
