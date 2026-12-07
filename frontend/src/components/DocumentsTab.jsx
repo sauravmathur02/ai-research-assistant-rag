@@ -21,6 +21,7 @@ export default function DocumentsTab({
   onDocumentsUpdated,
   onDeleteDocument,
   onDeleteDataset,
+  showLibrary = true,
 }) {
   const fileInputRef = useRef(null);
   const [selectedFiles, setSelectedFiles] = useState([]);
@@ -104,7 +105,7 @@ export default function DocumentsTab({
     <div>
       <div className="two-col">
         <div>
-          <h2 className="section-title">1. Document & Dataset Ingestion</h2>
+          <h2 className="section-title">Upload files</h2>
           <p className="section-desc">
             Upload <strong>PDF, DOCX, TXT</strong> documents for vector RAG, or{' '}
             <strong>CSV, SQLite, DB</strong> datasets for Text-to-SQL analysis.
@@ -226,7 +227,7 @@ export default function DocumentsTab({
         <div>
           {selectedFiles.length > 0 ? (
             <>
-              <h2 className="section-title">2. Extracted Preview</h2>
+              <h2 className="section-title">Preview before indexing</h2>
               <p className="section-desc">
                 Inspect extracted document text or dataset rows before indexing.
               </p>
@@ -291,11 +292,11 @@ export default function DocumentsTab({
         </div>
       </div>
 
-      {documents.length > 0 && (
+      {showLibrary && documents.length > 0 && (
         <div style={{ marginTop: '2rem', paddingTop: '1.5rem', borderTop: '1px solid var(--border)' }}>
           <h2 className="section-title">Indexed Vector Documents</h2>
           <p className="section-desc">
-            Documents stored in ChromaDB and tracked in SQLite for RAG & Search.
+            Documents indexed in pgvector for chat and search.
           </p>
           <div className="file-list">
             {documents.map((doc) => {
@@ -331,7 +332,7 @@ export default function DocumentsTab({
         </div>
       )}
 
-      {datasets?.length > 0 && (
+      {showLibrary && datasets?.length > 0 && (
         <div style={{ marginTop: '1.75rem', paddingTop: '1.25rem', borderTop: '1px solid var(--border)' }}>
           <h2 className="section-title">Indexed SQL Datasets</h2>
           <p className="section-desc">

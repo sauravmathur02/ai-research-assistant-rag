@@ -1,6 +1,6 @@
 // API client: bearer auth with silent refresh, Server-Sent Events streaming, optional BYO Gemini key.
 // VITE_API_BASE_URL points the static frontend (Cloudflare Pages) at the API (Hugging Face Space).
-const API_ROOT = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+export const API_ROOT = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const API_BASE = `${API_ROOT}/api`;
 
 const TOKEN_KEY = 'ara_tokens';
@@ -18,11 +18,11 @@ function loadTokens() {
   }
 }
 
-function saveTokens(next) {
+function saveTokens(next, reason = null) {
   tokens = next;
   if (next) localStorage.setItem(TOKEN_KEY, JSON.stringify(next));
   else localStorage.removeItem(TOKEN_KEY);
-  authListeners.forEach((fn) => fn(next));
+  authListeners.forEach((fn) => fn(next, reason));
 }
 
 export function onAuthChange(fn) {
@@ -48,10 +48,11 @@ export function setUserApiKey(key) {
 }
 
 export class ApiError extends Error {
-  constructor(message, status, body) {
+  constructor(message, status, body, requestId = null) {
     super(message);
     this.status = status;
     this.body = body;
+    this.requestId = requestId || (body && typeof body === 'object' ? body.request_id : null) || null;
   }
 }
 
@@ -64,7 +65,7 @@ async function parseResponse(res) {
       (typeof data === 'string' && data) ||
       res.statusText ||
       'Request failed';
-    throw new ApiError(msg, res.status, data);
+    throw new ApiError(msg, res.status, data, res.headers.get('x-request-id'));
   }
   return data;
 }
@@ -87,7 +88,7 @@ async function refreshTokens() {
         body: JSON.stringify({ refresh_token: tokens.refresh_token }),
       });
       if (!res.ok) {
-        saveTokens(null);
+        saveTokens(null, 'expired');
         throw new ApiError('Your session has expired. Please sign in again.', 401);
       }
       const data = await res.json();
@@ -162,6 +163,20 @@ export async function deleteAccount() {
 // --- System -------------------------------------------------------------------------------
 export async function fetchHealth() {
   return parseResponse(await fetch(`${API_BASE}/health`));
+}
+
+/** True when the API is up and its models are loaded. Never throws (a sleeping Space fails CORS). */
+export async function checkReady(timeoutMs = 6000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${API_BASE}/ready`, { signal: ctrl.signal, cache: 'no-store' });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // --- Documents & datasets ---------------------------------------------------------------------
