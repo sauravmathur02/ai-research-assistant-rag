@@ -29,19 +29,20 @@ logger = logging.getLogger("ara.app")
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 MAINTENANCE_INTERVAL_SECONDS = 3600
 
-_state = {"models_ready": False, "template_ready": False, "started_at": time.time()}
+_state = {"models_ready": False, "started_at": time.time()}
 
 
 def _startup_work() -> None:
-    """Slow, best-effort startup: load models and index demo data without blocking the server."""
+    """Load models in the background so the server accepts health checks immediately.
+
+    Demo data is seeded once per deploy by ``python -m src.cli seed`` (see scripts/start.sh),
+    not here, so multiple workers never race on it.
+    """
     from src.embedding import warm_up
-    from src.workspace import ensure_template_workspace
 
     try:
         warm_up()
         _state["models_ready"] = True
-        ensure_template_workspace()
-        _state["template_ready"] = True
     except Exception:
         logger.exception("Startup warm-up failed")
 
@@ -88,7 +89,7 @@ def create_app() -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
-        allow_origin_regex=r"https://[a-z0-9-]+\.ai-research-assistant[a-z0-9-]*\.pages\.dev",
+        allow_origin_regex=settings.cors_origin_regex or None,
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Gemini-Api-Key", "X-Request-ID"],
@@ -178,7 +179,7 @@ def create_app() -> FastAPI:
     def ready() -> JSONResponse:
         """Readiness: database reachable and models loaded."""
         db_ok = ping()
-        body = {"database": db_ok, "models": _state["models_ready"], "demo_data": _state["template_ready"]}
+        body = {"database": db_ok, "models": _state["models_ready"]}
         ok = db_ok and (_state["models_ready"] or settings.environment == "test")
         return JSONResponse({"status": "ready" if ok else "starting", **body}, status_code=200 if ok else 503)
 

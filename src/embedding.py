@@ -8,6 +8,16 @@ from src.config import get_settings
 _lock = threading.Lock()
 _model: Any = None
 _reranker: Any = None
+_threads_configured = False
+
+
+def _configure_threads() -> None:
+    global _threads_configured
+    if not _threads_configured:
+        import torch
+
+        torch.set_num_threads(max(1, get_settings().torch_threads))
+        _threads_configured = True
 
 
 def _get_model() -> Any:
@@ -15,6 +25,7 @@ def _get_model() -> Any:
     if _model is None:
         with _lock:
             if _model is None:
+                _configure_threads()
                 from sentence_transformers import SentenceTransformer
 
                 _model = SentenceTransformer(get_settings().embedding_model)
@@ -37,6 +48,7 @@ def _get_reranker() -> Any:
     if _reranker is None:
         with _lock:
             if _reranker is None:
+                _configure_threads()
                 from sentence_transformers import CrossEncoder
 
                 _reranker = CrossEncoder(get_settings().reranker_model)

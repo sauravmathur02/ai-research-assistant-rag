@@ -12,7 +12,6 @@ from src.workspace import seed_workspace_from_template
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 _optional_bearer = HTTPBearer(auto_error=False)
-GUEST_CREATIONS_PER_IP_PER_DAY = 20
 
 
 def _user_payload(user: User) -> dict:
@@ -51,7 +50,13 @@ def create_guest(body: GuestRequest, request: Request) -> TokenResponse:
     _throttle(request, "auth")
     ip = client_ip(request)
     auth.verify_turnstile(body.turnstile_token, ip)
-    hit(f"guest:{ip}", DAY, GUEST_CREATIONS_PER_IP_PER_DAY, kind="guest_create", message="Guest limit reached for today.")
+    hit(
+        f"guest:{ip}",
+        DAY,
+        get_settings().guest_creations_per_ip_per_day,
+        kind="guest_create",
+        message="Guest limit reached for today.",
+    )
     user = auth.create_guest()
     seed_workspace_from_template(user.id)
     return _tokens(user)

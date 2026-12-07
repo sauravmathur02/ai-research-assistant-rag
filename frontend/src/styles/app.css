@@ -1489,3 +1489,27 @@ body.dragging-sidebar * {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------- Auth & account ---------- */
+.auth-shell { min-height: 100vh; display: grid; place-items: center; padding: 1.5rem; }
+.auth-card { width: min(440px, 100%); display: flex; flex-direction: column; gap: 0.9rem; padding: 1.6rem; }
+.auth-brand { display: flex; align-items: center; gap: 0.8rem; margin-bottom: 0.3rem; }
+.auth-lead { color: var(--text-2); font-size: 0.92rem; line-height: 1.55; margin: 0; }
+.auth-hint { color: var(--text-3); font-size: 0.78rem; line-height: 1.45; margin: 0; }
+.auth-wide { width: 100%; justify-content: center; }
+.auth-row { display: flex; gap: 0.5rem; }
+.auth-row > * { flex: 1; justify-content: center; }
+.auth-divider { text-align: center; color: var(--text-4); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.08em; }
+.auth-form { display: flex; flex-direction: column; gap: 0.7rem; }
+.auth-field { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: var(--text-3); }
+.auth-turnstile:empty { display: none; }
+.account-menu { position: relative; }
+.account-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+.account-dot[data-guest='true'] { background: var(--amber); }
+.account-panel { position: absolute; right: 0; top: calc(100% + 8px); width: 320px; z-index: 50; display: flex; flex-direction: column; gap: 0.7rem; padding: 1rem; box-shadow: var(--shadow); background: var(--surface-elevated); }
+.account-panel-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; word-break: break-all; }
+.account-section { display: flex; flex-direction: column; gap: 0.4rem; border-top: 1px solid var(--border); padding-top: 0.7rem; }
+.account-label { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; font-weight: 600; color: var(--text-2); }
+.icon-btn { background: none; border: none; color: var(--text-3); cursor: pointer; padding: 2px; }
+.btn-danger { background: rgba(239, 68, 68, 0.12); color: var(--red); border: 1px solid rgba(239, 68, 68, 0.3); }
+.live-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 0.6rem; }

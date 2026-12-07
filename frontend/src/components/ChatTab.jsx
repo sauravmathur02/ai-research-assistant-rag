@@ -28,6 +28,7 @@ export default function ChatTab({
   datasets,
   chunksCount,
   chatHistory,
+  liveAnswer,
   processing,
   useMultiAgent,
   setUseMultiAgent,
@@ -42,7 +43,7 @@ export default function ChatTab({
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatHistory.length, processing]);
+  }, [chatHistory.length, processing, liveAnswer?.text?.length, liveAnswer?.steps?.length]);
 
   const hasAnyKnowledge = chunksCount > 0 || (datasets?.length || 0) > 0 || enableWebSearch;
 
@@ -254,7 +255,34 @@ export default function ChatTab({
           ))
         )}
 
-        {processing && (
+        {processing && liveAnswer && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+            <div className="msg-row user">
+              <div className="msg-avatar user">
+                <User size={16} />
+              </div>
+              <div className="msg-bubble">{liveAnswer.question}</div>
+            </div>
+            <div className="msg-row assistant">
+              <div className="msg-avatar assistant">
+                <Bot size={16} />
+              </div>
+              <div className="msg-bubble">
+                <div className="live-steps">
+                  {liveAnswer.steps.map((s, i) => (
+                    <span key={i} className={`badge `} title={s.summary}>
+                      {s.agent} · {s.latency_ms} ms
+                    </span>
+                  ))}
+                  {!liveAnswer.text && <span className="spinner" style={{ color: 'var(--accent)' }} />}
+                </div>
+                {liveAnswer.text && <MarkdownView content={liveAnswer.text} />}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {processing && !liveAnswer && (
           <div className="msg-row assistant">
             <div className="msg-avatar assistant">
               <Bot size={16} />

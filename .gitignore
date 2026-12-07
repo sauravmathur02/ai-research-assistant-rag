@@ -22,6 +22,5 @@ frontend/dist/
 eval/results/latest.json
 .coverage
 coverage.xml
-loadtest/results/*.csv
-loadtest/results/*.html
+loadtest/results/
 .claude/

@@ -31,6 +31,7 @@ class Settings(BaseSettings):
 
     # --- CORS / HTTP -----------------------------------------------------
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000"
+    cors_origin_regex: str = ""
     metrics_token: str = ""
 
     # --- LLM -------------------------------------------------------------
@@ -46,6 +47,7 @@ class Settings(BaseSettings):
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     reranker_enabled: bool = False
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    torch_threads: int = 1  # per worker; avoids CPU oversubscription with several workers/threads
 
     # --- Quotas & limits -------------------------------------------------
     max_upload_mb: float = 5.0
@@ -59,6 +61,7 @@ class Settings(BaseSettings):
     global_daily_llm_calls: int = 900
     requests_per_minute: int = 60
     auth_attempts_per_minute: int = 10
+    guest_creations_per_ip_per_day: int = 20
 
     # --- Observability ---------------------------------------------------
     sentry_dsn: str = ""

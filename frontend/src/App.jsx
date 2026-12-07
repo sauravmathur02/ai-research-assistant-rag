@@ -20,11 +20,18 @@ import {
   fetchAnalyticsHistory,
   fetchDocuments,
   fetchHealth,
+  fetchMe,
   fetchSession,
   fetchSessions,
+  getStoredUser,
+  isAuthenticated,
+  onAuthChange,
   queryAssistant,
+  streamQuery,
 } from './api/client';
+import AccountMenu from './components/AccountMenu';
 import AnalyticsTab from './components/AnalyticsTab';
+import AuthScreen from './components/AuthScreen';
 import ChatTab from './components/ChatTab';
 import CompareTab from './components/CompareTab';
 import DocumentsTab from './components/DocumentsTab';
@@ -42,6 +49,27 @@ const TABS = [
 ];
 
 export default function App() {
+  const [user, setUser] = useState(() => (isAuthenticated() ? getStoredUser() : null));
+  const [authMode, setAuthMode] = useState(null);
+
+  useEffect(() => onAuthChange((t) => setUser(t?.user || null)), []);
+
+  if (!user || authMode) {
+    return (
+      <AuthScreen
+        initialMode={authMode || 'welcome'}
+        onCancel={authMode ? () => setAuthMode(null) : undefined}
+        onAuthenticated={(u) => {
+          setAuthMode(null);
+          setUser(u);
+        }}
+      />
+    );
+  }
+  return <Workspace key={user.id} user={user} onSignedOut={() => setUser(null)} onUpgrade={() => setAuthMode('register')} />;
+}
+
+function Workspace({ user, onSignedOut, onUpgrade }) {
   const [theme, setTheme] = useState(() => {
     const saved = localStorage.getItem('rag_theme');
     return saved === 'light' || saved === 'dark' ? saved : 'dark';
@@ -64,6 +92,8 @@ export default function App() {
   const [lastMetrics, setLastMetrics] = useState(null);
   const [historyAnalytics, setHistoryAnalytics] = useState(null);
   const [lastComparison, setLastComparison] = useState(null);
+  const [quota, setQuota] = useState(null);
+  const [liveAnswer, setLiveAnswer] = useState(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -72,13 +102,15 @@ export default function App() {
 
   const refreshState = useCallback(async () => {
     try {
-      const [h, d, s, hist] = await Promise.all([
+      const [h, d, s, hist, me] = await Promise.all([
         fetchHealth(),
         fetchDocuments(),
         fetchSessions(),
         fetchAnalyticsHistory(),
+        fetchMe(),
       ]);
       setHealth(h);
+      setQuota(me.quota);
       setDocuments(d.documents || []);
       setDatasets(d.datasets || []);
       setChunksCount(d.chunks_count || 0);
@@ -224,14 +256,19 @@ export default function App() {
         }
       }
 
-      const res = await queryAssistant({
-        question,
-        chatHistory,
-        forceComparison,
-        useMultiAgent,
-        enableWebSearch,
-        sessionId: sid,
-      });
+      const params = { question, chatHistory, forceComparison, useMultiAgent, enableWebSearch, sessionId: sid };
+      let res;
+      if (useMultiAgent) {
+        setLiveAnswer({ question, text: '', steps: [] });
+        res = await streamQuery(params, {
+          onStep: (step) => setLiveAnswer((prev) => prev && { ...prev, steps: [...prev.steps, step] }),
+          onToken: (t) => setLiveAnswer((prev) => prev && { ...prev, text: prev.text + t }),
+          onReset: () => setLiveAnswer((prev) => prev && { ...prev, text: '' }),
+          onReplace: (t) => setLiveAnswer((prev) => prev && { ...prev, text: t }),
+        });
+      } else {
+        res = await queryAssistant(params);
+      }
 
       const entry = {
         question,
@@ -261,6 +298,7 @@ export default function App() {
       await refreshState();
       return res;
     } finally {
+      setLiveAnswer(null);
       setProcessing(false);
     }
   }
@@ -302,12 +340,13 @@ export default function App() {
             <div>
               <div className="page-hdr-t1">AI Research Assistant</div>
               <div className="page-hdr-t2">
-                LangGraph Multi-Agent RAG · Hybrid Search · Read-Only SQL Explorer
+                LangGraph Multi-Agent RAG · pgvector Hybrid Search · Read-Only SQL Sandbox
               </div>
             </div>
           </div>
 
           <div className="header-actions">
+            <AccountMenu user={user} quota={quota} onSignedOut={onSignedOut} onUpgrade={onUpgrade} />
             <button
               type="button"
               className="theme-toggle-btn"
@@ -362,6 +401,7 @@ export default function App() {
               datasets={datasets}
               chunksCount={chunksCount}
               chatHistory={chatHistory}
+              liveAnswer={liveAnswer}
               processing={processing}
               useMultiAgent={useMultiAgent}
               setUseMultiAgent={setUseMultiAgent}
