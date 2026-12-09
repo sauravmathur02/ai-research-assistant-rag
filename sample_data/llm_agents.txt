@@ -1,0 +1,20 @@
+Multi-Agent LLM Workflows with LangGraph
+
+LangGraph models an agent workflow as a state machine. Each node is a function that reads a shared state object and returns a partial update. Edges, including conditional edges, decide which node runs next. This makes control flow explicit, testable, and observable, unlike free-form agent loops where the model decides every step.
+
+Typical research assistant graph
+Planner: rewrites follow-up questions into standalone queries, detects intent (document question, comparison, SQL analytics, or web lookup), and decides which tools are needed.
+RAG Retriever: performs hybrid semantic and keyword retrieval over the user's documents, partitioning the search per document when the question compares several files.
+SQL Analyst: converts natural language to a read-only SQL query over uploaded datasets, executes it in a sandbox, and retries once with the error message if the query fails.
+Web Researcher: optionally fetches live web results when local evidence is insufficient.
+Synthesizer: writes the final answer from all gathered evidence with inline citations.
+Verifier: checks whether the answer is grounded; if local evidence was weak and web search is allowed, it routes back to the Web Researcher for one retry.
+
+Streaming
+Users perceive latency mostly as time to first token. Streaming the synthesizer output token by token over Server-Sent Events, while also streaming which agent is currently running, makes a multi-second pipeline feel responsive.
+
+Reliability practices
+Wrap every external call with timeouts and retries with exponential backoff. Cache deterministic LLM calls such as intent classification and query routing by hashing the prompt. Provide graceful degradation: if the LLM quota is exhausted, return the retrieved passages instead of an error. Enforce per-user rate limits and a global daily budget so one user cannot exhaust a shared free-tier API key.
+
+Observability
+Record per-node latency histograms in Prometheus, trace each LLM generation with its prompt and output in a tool such as Langfuse, and attach a request ID to every log line so a slow request can be followed end to end.

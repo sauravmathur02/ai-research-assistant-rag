@@ -1,0 +1,66 @@
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-0: #08080f;
+  --bg-1: #0d0d1a;
+  --bg-2: #121221;
+  --bg-3: #191a2e;
+  --surface: rgba(255, 255, 255, 0.038);
+  --surface-hover: rgba(255, 255, 255, 0.068);
+  --surface-elevated: rgba(18, 18, 33, 0.86);
+  --accent: #6366f1;
+  --accent-2: #8b5cf6;
+  --cyan: #06b6d4;
+  --green: #10b981;
+  --amber: #f59e0b;
+  --red: #ef4444;
+  --accent-dim: rgba(99, 102, 241, 0.14);
+  --accent-glow: rgba(99, 102, 241, 0.35);
+  --text-1: #f1f5f9;
+  --text-2: #cbd5e1;
+  --text-3: #94a3b8;
+  --text-4: #64748b;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-accent: rgba(99, 102, 241, 0.32);
+  --user-bubble: linear-gradient(135deg, rgba(99, 102, 241, 0.24), rgba(139, 92, 246, 0.18));
+  --kpi-bg: linear-gradient(135deg, rgba(99, 102, 241, 0.1), rgba(139, 92, 246, 0.04));
+  --code-bg: rgba(0, 0, 0, 0.35);
+  --shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+  --shadow-sm: 0 2px 12px rgba(0, 0, 0, 0.25);
+  --doc-pill-text: #a5b4fc;
+  --doc-pill-bg: rgba(99, 102, 241, 0.1);
+  --doc-pill-border: rgba(99, 102, 241, 0.22);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-0: #f4f6fb;
+  --bg-1: #ffffff;
+  --bg-2: #f8fafc;
+  --bg-3: #eef2ff;
+  --surface: rgba(255, 255, 255, 0.92);
+  --surface-hover: #ffffff;
+  --surface-elevated: rgba(255, 255, 255, 0.96);
+  --accent: #4f46e5;
+  --accent-2: #7c3aed;
+  --cyan: #0891b2;
+  --green: #059669;
+  --amber: #d97706;
+  --red: #dc2626;
+  --accent-dim: rgba(79, 70, 229, 0.1);
+  --accent-glow: rgba(79, 70, 229, 0.22);
+  --text-1: #0f172a;
+  --text-2: #1e293b;
+  --text-3: #475569;
+  --text-4: #64748b;
+  --border: rgba(15, 23, 42, 0.1);
+  --border-accent: rgba(79, 70, 229, 0.32);
+  --user-bubble: linear-gradient(135deg, rgba(79, 70, 229, 0.12), rgba(124, 58, 237, 0.08));
+  --kpi-bg: linear-gradient(135deg, rgba(79, 70, 229, 0.06), rgba(124, 58, 237, 0.02));
+  --code-bg: #f1f5f9;
+  --shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.05);
+  --doc-pill-text: #4338ca;
+  --doc-pill-bg: rgba(79, 70, 229, 0.08);
+  --doc-pill-border: rgba(79, 70, 229, 0.2);
+}

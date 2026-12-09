@@ -1,0 +1,19 @@
+Vector Database Comparison Notes
+
+pgvector
+pgvector is a Postgres extension that adds a vector column type and distance operators: <-> for Euclidean distance, <=> for cosine distance, and <#> for negative inner product. It supports exact search and two approximate index types, IVFFlat and HNSW. HNSW offers better recall and query speed at the cost of slower index builds and more memory. Because it lives inside Postgres, pgvector gets transactions, joins, row-level filtering, backups, and point-in-time recovery for free. Managed Postgres providers such as Neon, Supabase, and AWS RDS offer it. Best fit: applications that already use Postgres and have up to tens of millions of vectors.
+
+ChromaDB
+ChromaDB is an open-source embedding database designed for developer ergonomics. It runs embedded in a Python process or as a server, persists to local disk, and supports metadata filters. It is excellent for prototypes and notebooks. Running it on ephemeral container platforms requires a persistent volume, otherwise the index is lost on restart. Best fit: local development and single-node applications.
+
+Qdrant
+Qdrant is a Rust-based vector search engine with rich payload filtering, quantization, and horizontal scaling. It offers a managed cloud with a free tier. Best fit: dedicated large-scale vector search with complex filters.
+
+FAISS
+FAISS is a library from Meta for efficient similarity search on CPU and GPU. It is not a database: it has no persistence layer, metadata, or access control by itself. Best fit: offline batch similarity and research.
+
+Multi-tenancy
+For multi-user SaaS, every vector must be scoped to a tenant. In pgvector this is simply a user_id column with a B-tree index and a WHERE clause; with small per-tenant corpora an exact scan of the tenant's rows gives 100 percent recall with low latency. Approximate HNSW indexes combined with selective filters can return fewer than k results, which pgvector 0.8 mitigates with iterative index scans.
+
+Decision summary
+Choose pgvector when you want one operational database, strong consistency, and simple tenant isolation. Choose a dedicated engine such as Qdrant when vector volume or query throughput outgrows a single Postgres instance.

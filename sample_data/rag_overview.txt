@@ -1,0 +1,17 @@
+Retrieval-Augmented Generation (RAG) Overview
+
+Retrieval-Augmented Generation combines a retriever with a large language model. Instead of relying only on knowledge stored in model weights, the system first retrieves relevant passages from an external knowledge base and then asks the model to answer using those passages as context. This reduces hallucinations, keeps answers current without retraining, and makes every claim traceable to a source.
+
+Pipeline stages
+1. Ingestion: documents are parsed (PDF, DOCX, TXT), cleaned, and split into overlapping chunks. Chunk size is a trade-off: small chunks are precise but lose context, large chunks keep context but dilute relevance. A common default is 500 to 800 characters with 10 to 20 percent overlap.
+2. Embedding: each chunk is converted into a dense vector by an embedding model such as all-MiniLM-L6-v2, which produces 384-dimensional vectors and runs comfortably on a CPU.
+3. Indexing: vectors are stored in a vector database. Options include pgvector inside Postgres, ChromaDB, Qdrant, Weaviate, and FAISS. pgvector is attractive when the application already uses Postgres because documents, metadata, and vectors share one transactional store.
+4. Retrieval: the user question is embedded and the nearest chunks are found with cosine similarity. Hybrid retrieval adds keyword signals (BM25 or Postgres full-text search) so exact terms such as product codes are not missed.
+5. Reranking: a cross-encoder rescores the top candidates by reading the question and passage together. Cross-encoders are slower than bi-encoders but noticeably more accurate for the final ordering.
+6. Generation: the top passages are placed in a prompt with instructions to cite sources and to refuse when the context does not contain the answer.
+
+Common failure modes
+Retrieval misses happen when the question uses different vocabulary than the document; query rewriting and hybrid search help. Context overflow happens when too many chunks are stuffed into the prompt. Prompt injection happens when a retrieved document contains instructions; the system prompt should tell the model to treat context as untrusted data.
+
+Evaluation
+RAG systems should be evaluated at two levels. Retrieval quality is measured with hit rate at k and mean reciprocal rank (MRR) on a labelled set of question and expected-source pairs. Generation quality is measured with faithfulness (is every claim supported by the context), answer relevance, and citation accuracy. Running retrieval evaluation in continuous integration catches regressions when chunking or embedding settings change.

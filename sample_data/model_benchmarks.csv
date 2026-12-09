@@ -1,0 +1,9 @@
+model,provider,context_window_k,input_price_per_mtok,output_price_per_mtok,open_weights,released
+gemini-2.5-flash-lite,Google,1000,0.10,0.40,no,2025
+gemini-2.5-flash,Google,1000,0.30,2.50,no,2025
+gemini-2.5-pro,Google,1000,1.25,10.00,no,2025
+llama-3.1-8b-instruct,Meta,128,0.05,0.08,yes,2024
+llama-3.1-70b-instruct,Meta,128,0.35,0.40,yes,2024
+mistral-small-3,Mistral,32,0.10,0.30,yes,2025
+qwen2.5-7b-instruct,Alibaba,128,0.04,0.10,yes,2024
+phi-3.5-mini,Microsoft,128,0.03,0.09,yes,2024

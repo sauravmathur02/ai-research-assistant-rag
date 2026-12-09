@@ -1,0 +1,88 @@
+name: Deploy
+
+# Runs after CI succeeds on main. Every step is free-tier:
+#   backend  -> Hugging Face Space (Docker SDK), pushed via git
+#   frontend -> Cloudflare Pages, uploaded with wrangler
+# Required repository secrets: HF_TOKEN, HF_SPACE (e.g. "user/ai-research-assistant-api"),
+#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, CF_PAGES_PROJECT, VITE_API_BASE_URL
+# Optional: VITE_TURNSTILE_SITE_KEY
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Push to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ secrets.HF_SPACE }}
+        run: |
+          set -euo pipefail
+          HF_USER="${HF_SPACE%%/*}"
+          git clone "https://${HF_USER}:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE}" space
+          rsync -a --delete \
+            --exclude '.git' --exclude 'space' --exclude 'frontend/node_modules' \
+            --exclude 'docs' --exclude '.github' --exclude 'loadtest/results' \
+            ./ space/
+          cp deploy/hf-space/README.md space/README.md
+          cd space
+          git config user.email "ci@github-actions"
+          git config user.name "GitHub Actions"
+          git add -A
+          git commit -m "Deploy ${GITHUB_SHA::7}" || echo "No changes to deploy"
+          git push
+      - name: Wait for the Space to become ready
+        env:
+          HF_SPACE: ${{ secrets.HF_SPACE }}
+        run: |
+          host="https://$(echo "${HF_SPACE}" | tr '/' '-' | tr '[:upper:]_' '[:lower:]-').hf.space"
+          for i in $(seq 1 60); do
+            if curl -fsS "${host}/api/ready" >/dev/null; then echo "Ready: ${host}"; exit 0; fi
+            sleep 20
+          done
+          echo "Space did not become ready in 20 minutes" && exit 1
+
+  frontend:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+        env:
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          VITE_TURNSTILE_SITE_KEY: ${{ secrets.VITE_TURNSTILE_SITE_KEY }}
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@3 pages deploy dist --project-name "${{ secrets.CF_PAGES_PROJECT }}" --branch main

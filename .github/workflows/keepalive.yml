@@ -1,0 +1,22 @@
+name: Keep-alive and maintenance
+
+# Free Hugging Face Spaces sleep after ~48h without traffic. A light ping every 12 hours keeps the
+# demo warm for recruiters; it also exercises the readiness endpoint as a basic uptime check.
+on:
+  schedule:
+    - cron: "17 */12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping API readiness
+        env:
+          API_URL: ${{ secrets.VITE_API_BASE_URL }}
+        run: |
+          if [ -z "${API_URL}" ]; then echo "VITE_API_BASE_URL not set; skipping"; exit 0; fi
+          curl -fsS --retry 5 --retry-delay 30 --retry-all-errors "${API_URL}/api/ready"
