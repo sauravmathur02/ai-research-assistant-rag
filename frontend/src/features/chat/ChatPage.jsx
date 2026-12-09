@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BookOpen, Download, Lightbulb, Microscope, Plus } from 'lucide-react';
+import { BookOpen, Download, Lightbulb, Microscope, Plus, Sparkles } from 'lucide-react';
 import { href } from '../../app/routes';
+import { useAuth } from '../../state/AuthContext';
 import { useToast } from '../../state/ToastContext';
 import { useWorkspace } from '../../state/WorkspaceContext';
 import { EmptyState, Skeleton } from '../../ui/primitives';
@@ -13,6 +14,7 @@ import { buildSuggestions } from './suggestions';
 import { useChat } from './useChat';
 
 export default function ChatPage() {
+  const { user } = useAuth();
   const ws = useWorkspace();
   const toast = useToast();
   const [inspectorOpen, setInspectorOpen] = useState(false); // slide-over on narrow screens
@@ -79,10 +81,15 @@ export default function ChatPage() {
 
   function exportChat() {
     const md = chatToMarkdown(session?.title, chat.messages);
+    const slug =
+      (session?.title || 'research-chat')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'research-chat';
     const url = URL.createObjectURL(new Blob([md], { type: 'text/markdown;charset=utf-8' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `.md`;
+    a.download = `${slug}.md`;
     a.click();
     URL.revokeObjectURL(url);
   }
@@ -98,6 +105,11 @@ export default function ChatPage() {
   } else if (chat.messages.length === 0 && !chat.live) {
     body = hasKnowledge ? (
       <div className="welcome">
+        {user?.is_guest && (
+          <div className="demo-pill">
+            <Sparkles size={13} /> Demo Workspace · Pre-seeded corpus &amp; SQL benchmark
+          </div>
+        )}
         <h2>What would you like to know?</h2>
         <p className="muted">
           Your workspace has {ws.documents.length} document{ws.documents.length === 1 ? '' : 's'}

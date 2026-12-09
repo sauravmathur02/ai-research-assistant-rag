@@ -2,16 +2,29 @@
 // VITE_API_BASE_URL points the static frontend (Cloudflare Pages) at the API (Hugging Face Space).
 import type {
   AgentStep,
+  AnalyticsSummary,
   ChatMessage,
   Dataset,
+  DocumentChunk,
   DocumentsPayload,
   QueryResponse,
   Quota,
   Session,
   SqlResult,
   Tokens,
+  UploadJob,
   User,
 } from '../types';
+import type {
+  FeedbackRequest,
+  GuestRequest,
+  LoginRequest,
+  QueryRequest,
+  RefreshRequest,
+  RegisterRequest,
+  SearchRequest,
+  SqlRequest,
+} from './schema';
 
 export const API_ROOT: string = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const API_BASE = `${API_ROOT}/api`;
@@ -148,11 +161,13 @@ async function storeAuth(res: Response): Promise<User> {
 }
 
 export async function startGuest(turnstileToken: string | null = null): Promise<User> {
-  return storeAuth(await fetch(`${API_BASE}/auth/guest`, json('POST', { turnstile_token: turnstileToken })));
+  const body: GuestRequest = { turnstile_token: turnstileToken };
+  return storeAuth(await fetch(`${API_BASE}/auth/guest`, json('POST', body)));
 }
 
 export async function login(email: string, password: string): Promise<User> {
-  return storeAuth(await fetch(`${API_BASE}/auth/login`, json('POST', { email, password })));
+  const body: LoginRequest = { email, password };
+  return storeAuth(await fetch(`${API_BASE}/auth/login`, json('POST', body)));
 }
 
 export async function register(params: {
@@ -161,14 +176,15 @@ export async function register(params: {
   displayName?: string;
   turnstileToken?: string | null;
 }): Promise<User> {
+  const body: RegisterRequest = {
+    email: params.email,
+    password: params.password,
+    display_name: params.displayName || '',
+    turnstile_token: params.turnstileToken ?? null,
+  };
   // Sent with the guest token (if any) so the guest workspace is upgraded in place.
   const res = await fetch(`${API_BASE}/auth/register`, {
-    ...json('POST', {
-      email: params.email,
-      password: params.password,
-      display_name: params.displayName || '',
-      turnstile_token: params.turnstileToken ?? null,
-    }),
+    ...json('POST', body),
     headers: authHeaders({ 'Content-Type': 'application/json' }),
   });
   return storeAuth(res);
@@ -179,7 +195,8 @@ export async function logout(): Promise<void> {
   saveTokens(null);
   if (refresh) {
     try {
-      await fetch(`${API_BASE}/auth/logout`, json('POST', { refresh_token: refresh }));
+      const body: RefreshRequest = { refresh_token: refresh };
+      await fetch(`${API_BASE}/auth/logout`, json('POST', body));
     } catch {
       // best effort
     }
@@ -246,6 +263,11 @@ export const uploadDocuments = (files: File[]) =>
     '/documents/upload',
     filesForm(files),
   );
+export const uploadDocumentsAsync = (files: File[]) =>
+  request<{ jobs: UploadJob[] }>('/documents/upload/async', filesForm(files));
+export const fetchUploadJobs = () => request<{ jobs: UploadJob[] }>('/documents/jobs');
+export const fetchDocumentChunks = (name: string) =>
+  request<{ source: string; chunks: DocumentChunk[] }>(`/documents/${encodeURIComponent(name)}/chunks`);
 export const deleteDocument = (name: string) =>
   request<DocumentsPayload>(`/documents/${encodeURIComponent(name)}`, { method: 'DELETE' });
 export const clearDocuments = () => request<DocumentsPayload>('/documents', { method: 'DELETE' });
@@ -261,8 +283,10 @@ export const renameSession = (id: string, title: string) =>
   request<{ session: Session }>(`/sessions/${encodeURIComponent(id)}`, json('PATCH', { title }));
 export const deleteSession = (id: string) =>
   request<{ sessions: Session[] }>(`/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
-export const sendFeedback = (messageId: number, value: 1 | -1 | 0) =>
-  request<{ ok: boolean }>(`/messages/${messageId}/feedback`, json('POST', { value }));
+export const sendFeedback = (messageId: number, value: 1 | -1 | 0, reason?: string | null) => {
+  const body: FeedbackRequest = { value, reason: reason ?? null };
+  return request<{ ok: boolean }>(`/messages/${messageId}/feedback`, json('POST', body));
+};
 
 // --- Search, SQL, analytics -----------------------------------------------------------------
 export interface SearchHit extends Pick<SourceLike, 'source' | 'chunk_index' | 'content' | 'similarity'> {
@@ -284,23 +308,21 @@ export interface SearchResponse {
 
 export function searchDocuments(params: {
   query: string;
-  mode?: string;
+  mode?: 'hybrid' | 'semantic' | 'keyword';
   sourceFilter?: string[];
   topK?: number;
   minSimilarity?: number;
   includeWeb?: boolean;
 }) {
-  return request<SearchResponse>(
-    '/search',
-    json('POST', {
-      query: params.query,
-      mode: params.mode || 'hybrid',
-      source_filter: params.sourceFilter || [],
-      top_k: params.topK ?? 10,
-      min_similarity: params.minSimilarity ?? 0,
-      include_web: params.includeWeb ?? false,
-    }),
-  );
+  const body: SearchRequest = {
+    query: params.query,
+    mode: params.mode || 'hybrid',
+    source_filter: params.sourceFilter || [],
+    top_k: params.topK ?? 10,
+    min_similarity: params.minSimilarity ?? 0,
+    include_web: params.includeWeb ?? false,
+  };
+  return request<SearchResponse>('/search', json('POST', body));
 }
 
 export interface SchemaTable {
@@ -311,9 +333,11 @@ export interface SchemaTable {
 }
 
 export const fetchSqlSchema = () => request<{ schema: SchemaTable[]; datasets: Dataset[] }>('/sql/schema');
-export const runSql = (params: { question?: string | null; sql?: string | null }) =>
-  request<SqlResult>('/sql', json('POST', { question: params.question ?? null, sql: params.sql ?? null }));
-export const fetchAnalyticsHistory = () => request<Record<string, any>>('/analytics/history');
+export const runSql = (params: { question?: string | null; sql?: string | null }) => {
+  const body: SqlRequest = { question: params.question ?? null, sql: params.sql ?? null };
+  return request<SqlResult>('/sql', json('POST', body));
+};
+export const fetchAnalyticsHistory = () => request<AnalyticsSummary>('/analytics/history');
 
 // --- Questions ----------------------------------------------------------------------------
 export interface QueryParams {
@@ -325,7 +349,7 @@ export interface QueryParams {
   sessionId?: string | null;
 }
 
-function queryBody(p: QueryParams) {
+function queryBody(p: QueryParams): QueryRequest {
   return {
     question: p.question,
     chat_history: (p.chatHistory || []).slice(-6).map((item) => ({

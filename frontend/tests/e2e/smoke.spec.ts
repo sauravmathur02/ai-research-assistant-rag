@@ -8,7 +8,7 @@ test.beforeEach(async ({ page }) => {
 test('guest can ask a question and inspect the answer', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { level: 1 })).toContainText('Ask questions across your documents');
-  await page.getByRole('button', { name: /try the live demo/i }).click();
+  await page.getByRole('button', { name: /launch demo workspace|try the live demo/i }).click();
 
   await expect(page).toHaveURL(/#\/app\/chat/);
   await expect(page.getByText('What would you like to know?')).toBeVisible();
@@ -19,7 +19,7 @@ test('guest can ask a question and inspect the answer', async ({ page }) => {
   await expect(page.locator('.msg-meta').last()).toContainText('sources');
 
   const inspector = page.getByLabel('Answer inspector');
-  await expect(inspector.getByText('Pipeline')).toBeVisible();
+  await expect(inspector.getByRole('heading', { name: 'Pipeline' })).toBeVisible();
   await expect(inspector.locator('.tl-row').first()).toContainText('Planner');
   await expect(inspector.locator('.insp-src').first()).toBeVisible();
 

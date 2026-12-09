@@ -45,7 +45,7 @@ test('public pages', async ({ page }) => {
   await page.goto('/');
   await page.evaluate(() => localStorage.removeItem('ara_tokens'));
   await page.reload();
-  await page.getByRole('button', { name: /try the live demo/i }).click();
+  await page.getByRole('button', { name: /launch demo workspace|try the live demo/i }).click();
   await expect(page.getByText(/waking up the demo server/i)).toBeVisible();
   await page.waitForTimeout(2500);
   await shot(page, 'wake-up');
@@ -55,7 +55,7 @@ test('workspace pages and streaming GIF frames', async ({ page }) => {
   await setTheme(page, 'dark');
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/');
-  await page.getByRole('button', { name: /try the live demo/i }).click();
+  await page.getByRole('button', { name: /launch demo workspace|try the live demo/i }).click();
   await expect(page.getByText('What would you like to know?')).toBeVisible();
   await shot(page, 'chat-empty');
 
@@ -112,7 +112,7 @@ test('light theme', async ({ page }) => {
   await page.goto('/');
   await page.waitForTimeout(7000);
   await shot(page, 'landing-light');
-  await page.getByRole('button', { name: /try the live demo/i }).click();
+  await page.getByRole('button', { name: /launch demo workspace|try the live demo/i }).click();
   await expect(page.getByText('What would you like to know?')).toBeVisible();
   await page.getByRole('button', { name: /hybrid retrieval/i }).click();
   await expect(page.locator('.msg-meta').last()).toBeVisible({ timeout: 60_000 });

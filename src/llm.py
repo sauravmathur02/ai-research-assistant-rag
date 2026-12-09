@@ -15,12 +15,13 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import logging
 import re
+import threading
 import time
 
 from sqlalchemy import select, update
 
 from src.config import get_settings
-from src.observability import LLM_CALLS, LLM_LATENCY, trace_observation
+from src.observability import LLM_CALLS, LLM_LATENCY, record_llm_usage, trace_observation
 
 logger = logging.getLogger("ara.llm")
 
@@ -102,6 +103,49 @@ def is_api_configured() -> bool:
     return get_settings().llm_provider == "fake" or bool(get_api_key())
 
 
+# --- Circuit breaker ------------------------------------------------------------------
+class _CircuitBreaker:
+    """Trips open after consecutive upstream failures so requests fail fast to local fallback."""
+
+    def __init__(self, failure_threshold: int = 4, cooldown_seconds: float = 45.0) -> None:
+        self.failure_threshold = failure_threshold
+        self.cooldown_seconds = cooldown_seconds
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._open_until = 0.0
+
+    def allow(self) -> bool:
+        with self._lock:
+            return time.monotonic() >= self._open_until
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._open_until = 0.0
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._failures += 1
+            if self._failures >= self.failure_threshold:
+                self._open_until = time.monotonic() + self.cooldown_seconds
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._open_until = 0.0
+
+
+_circuit_breaker = _CircuitBreaker()
+
+
+def reset_circuit_breaker() -> None:
+    _circuit_breaker.reset()
+
+
+def _approx_tokens(text: str) -> int:
+    return max(1, len(text) // 4) if text else 0
+
+
 # --- Provider calls -------------------------------------------------------------------
 _clients: dict[str, object] = {}
 
@@ -138,8 +182,14 @@ def _fake_response(prompt: str, purpose: str) -> str:
     if purpose == "route":
         return "ALL"
     if purpose in {"sql", "sql_fix"}:
+        if "ds_model_benchmarks" in prompt:
+            return "SELECT model, provider, context_window_k, open_weights, released FROM ds_model_benchmarks ORDER BY context_window_k DESC, model"
         return "SELECT name AS table_name FROM sqlite_master WHERE type = 'table' ORDER BY name"
-    cites = re.findall(r"Source: ([^\]\n]+?) \(Chunk (\d+)\)", prompt)
+    # Match context segment headers only, avoiding prompt instruction examples like [Source: filename.docx (Chunk 3)].
+    cites = re.findall(r"\[Segment \d+\s*\|\s*Source:\s*([^\]\n]+?)\s*\(Chunk\s*(\d+)\)\]", prompt)
+    if not cites and "Context Segments:" in prompt:
+        ctx_block = prompt.split("Context Segments:", 1)[1]
+        cites = re.findall(r"Source:\s*([^\]\n]+?)\s*\(Chunk\s*(\d+)\)", ctx_block)
     if not cites:
         return "I cannot find the answer to this question in the available sources."
     unique = list(dict.fromkeys(cites))[:3]
@@ -147,10 +197,13 @@ def _fake_response(prompt: str, purpose: str) -> str:
     return "Based on the retrieved context (fake LLM provider):\n\n" + "\n".join(lines)
 
 
-def _call_provider(prompt: str, purpose: str) -> str:
+def _call_provider(prompt: str, purpose: str) -> tuple[str, int, int]:
     settings = get_settings()
     if settings.llm_provider == "fake":
-        return _fake_response(prompt, purpose)
+        out = _fake_response(prompt, purpose)
+        return out, _approx_tokens(prompt), _approx_tokens(out)
+    if not using_user_key() and not _circuit_breaker.allow():
+        raise LLMUnavailableError("LLM circuit breaker is temporarily open after repeated upstream failures.")
     api_key = get_api_key()
     if not api_key:
         raise LLMUnavailableError("GEMINI_API_KEY is not configured.")
@@ -164,7 +217,12 @@ def _call_provider(prompt: str, purpose: str) -> str:
     text = response.text
     if not text:
         raise LLMUnavailableError("Gemini returned an empty response.")
-    return text
+    usage = getattr(response, "usage_metadata", None)
+    in_tok = int(getattr(usage, "prompt_token_count", 0) or _approx_tokens(prompt))
+    out_tok = int(getattr(usage, "candidates_token_count", 0) or _approx_tokens(text))
+    if not using_user_key():
+        _circuit_breaker.record_success()
+    return text, in_tok, out_tok
 
 
 def _stream_provider(prompt: str, purpose: str) -> Iterator[str]:
@@ -173,6 +231,8 @@ def _stream_provider(prompt: str, purpose: str) -> Iterator[str]:
         full = _fake_response(prompt, purpose)
         yield from re.findall(r"\S+\s*", full)
         return
+    if not using_user_key() and not _circuit_breaker.allow():
+        raise LLMUnavailableError("LLM circuit breaker is temporarily open after repeated upstream failures.")
     api_key = get_api_key()
     if not api_key:
         raise LLMUnavailableError("GEMINI_API_KEY is not configured.")
@@ -186,6 +246,8 @@ def _stream_provider(prompt: str, purpose: str) -> Iterator[str]:
     for chunk in stream:
         if chunk.text:
             yield chunk.text
+    if not using_user_key():
+        _circuit_breaker.record_success()
 
 
 # --- Runaway output guard -----------------------------------------------------------
@@ -264,24 +326,34 @@ def _charge_global_budget() -> None:
 
 # --- Public API ---------------------------------------------------------------------
 def generate_text(prompt: str, purpose: str = "generic", use_cache: bool = True) -> str:
-    """Generate a completion with cache, budget, retries, metrics, and tracing."""
+    """Generate a completion with cache, budget, retries, circuit breaker, metrics, and tracing."""
     key = _cache_key(prompt)
     if use_cache:
         cached = _cache_get(key)
         if cached is not None:
             LLM_CALLS.labels(purpose=purpose, outcome="cache_hit").inc()
+            record_llm_usage(_approx_tokens(prompt), _approx_tokens(cached), get_model_name(), cached=True)
             return cached
 
     _charge_global_budget()
     delay = 1.5
     attempts = 3
+    text = ""
+    in_tok = _approx_tokens(prompt)
+    out_tok = 0
     with trace_observation(f"llm.{purpose}", as_type="generation", model=get_model_name(), input=prompt) as obs:
         for attempt in range(attempts):
             start = time.perf_counter()
             try:
-                text = _call_provider(prompt, purpose)
+                raw = _call_provider(prompt, purpose)
+                if isinstance(raw, tuple):
+                    text, in_tok, out_tok = raw
+                else:
+                    text = raw
+                    out_tok = _approx_tokens(text)
                 LLM_LATENCY.labels(purpose=purpose).observe(time.perf_counter() - start)
                 LLM_CALLS.labels(purpose=purpose, outcome="ok").inc()
+                record_llm_usage(in_tok, out_tok, get_model_name(), cached=False)
                 obs.update(output=text)
                 break
             except LLMUnavailableError:
@@ -290,6 +362,8 @@ def generate_text(prompt: str, purpose: str = "generic", use_cache: bool = True)
             except Exception as exc:
                 LLM_CALLS.labels(purpose=purpose, outcome="error").inc()
                 if attempt == attempts - 1 or not _is_retryable(exc):
+                    if not using_user_key() and not _is_quota_error(exc):
+                        _circuit_breaker.record_failure()
                     if _is_quota_error(exc):
                         raise LLMQuotaError("Gemini API quota exceeded. Please wait a moment and retry.") from exc
                     raise LLMUnavailableError(f"LLM call failed: {exc}") from exc
@@ -309,6 +383,7 @@ def stream_text(prompt: str, purpose: str = "answer") -> Iterator[str]:
     cached = _cache_get(key)
     if cached is not None:
         LLM_CALLS.labels(purpose=purpose, outcome="cache_hit").inc()
+        record_llm_usage(_approx_tokens(prompt), _approx_tokens(cached), get_model_name(), cached=True)
         yield cached
         return
 
@@ -334,6 +409,8 @@ def stream_text(prompt: str, purpose: str = "answer") -> Iterator[str]:
             raise
         except Exception as exc:
             LLM_CALLS.labels(purpose=purpose, outcome="error").inc()
+            if not using_user_key() and not _is_quota_error(exc):
+                _circuit_breaker.record_failure()
             if _is_quota_error(exc):
                 raise LLMQuotaError("Gemini API quota exceeded. Please wait a moment and retry.") from exc
             raise LLMUnavailableError(f"LLM stream failed: {exc}") from exc
@@ -341,6 +418,7 @@ def stream_text(prompt: str, purpose: str = "answer") -> Iterator[str]:
         obs.update(output=full, metadata={"truncated": truncated})
     LLM_LATENCY.labels(purpose=purpose).observe(time.perf_counter() - start)
     LLM_CALLS.labels(purpose=purpose, outcome="ok").inc()
+    record_llm_usage(_approx_tokens(prompt), _approx_tokens(full), get_model_name(), cached=False)
     if full and not truncated:
         _cache_put(key, full)
 

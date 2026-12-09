@@ -5,6 +5,8 @@ import { formatMs } from '../../ui/primitives';
 import { numberCitations, plainAnswer } from './citations';
 import { stageLabel } from './suggestions';
 
+const FAILURE_TAGS = ['Wrong citation', 'Hallucinated', 'SQL error', 'Incomplete'];
+
 function CopyButton({ text }) {
   const [done, setDone] = useState(false);
   return (
@@ -44,6 +46,7 @@ export const LiveMessage = memo(function LiveMessage({ live }) {
 
 export default memo(function MessageItem({ message, selected, isLast, busy, onSelect, onCite, onRate, onRegenerate, onEdit }) {
   const total = (message.retrieval_time + message.generation_time) * 1000;
+  const totalTokens = (message.stats?.input_tokens || 0) + (message.stats?.output_tokens || 0);
   const canRate = typeof message.id === 'number';
   return (
     <article className="turn">
@@ -63,6 +66,7 @@ export default memo(function MessageItem({ message, selected, isLast, busy, onSe
         <MarkdownView content={numberCitations(message.answer, message.sources)} onCite={(n) => onCite(message.id, n)} />
         <div className="msg-meta">
           {total > 0 && <span className="mono">{formatMs(total)}</span>}
+          {totalTokens > 0 && <span className="mono">{totalTokens} tok</span>}
           {message.sources.length > 0 && <span>{message.sources.length} sources</span>}
           {message.stats?.comparison_mode && <span className="badge badge-sql">compare</span>}
           <span className="spacer" />
@@ -86,6 +90,22 @@ export default memo(function MessageItem({ message, selected, isLast, busy, onSe
             <Microscope size={13} /> Inspect
           </button>
         </div>
+        {canRate && message.feedback === -1 && (
+          <div className="feedback-reasons" role="group" aria-label="What went wrong?">
+            <span className="muted small">What went wrong?</span>
+            {FAILURE_TAGS.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                className={`reason-tag ${message.feedback_reason === tag ? 'active' : ''}`}
+                aria-pressed={message.feedback_reason === tag}
+                onClick={() => onRate(message, -1, tag)}
+              >
+                {tag}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </article>
   );

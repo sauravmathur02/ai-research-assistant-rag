@@ -17,7 +17,7 @@ from src.llm import (
     rephrase_query,
     stream_text,
 )
-from src.observability import AGENT_STEP_LATENCY, trace_observation
+from src.observability import AGENT_STEP_LATENCY, log_query_telemetry, trace_observation, track_query_usage
 from src.rag import (
     build_offline_fallback,
     extract_cited_documents,
@@ -495,12 +495,36 @@ def _initial_state(
     }
 
 
-def _build_response(final_state: dict, question: str, force_comparison: bool) -> dict:
+def _stage_timings(trace: list[dict]) -> dict[str, float]:
+    stage_map = {
+        "Planner": "route_ms",
+        "RAG Retriever": "retrieve_ms",
+        "SQL Analyst": "sql_ms",
+        "Web Researcher": "web_ms",
+        "Synthesizer": "synthesize_ms",
+        "Verifier": "verify_ms",
+    }
+    timings: dict[str, float] = {}
+    for step in trace:
+        key = stage_map.get(str(step.get("agent", "")))
+        if key:
+            timings[key] = round(timings.get(key, 0.0) + float(step.get("latency_ms", 0.0)), 1)
+    return timings
+
+
+def _build_response(final_state: dict, question: str, force_comparison: bool, usage: dict | None = None) -> dict:
     sources = final_state.get("sources") or []
     answer = final_state.get("answer", "")
+    trace = final_state.get("agent_trace") or []
+    stage_timings_ms = _stage_timings(trace)
     chunks_per_doc: dict[str, int] = {}
     for src in sources:
         chunks_per_doc[src["source"]] = chunks_per_doc.get(src["source"], 0) + 1
+
+    usage_info = usage or {}
+    in_tok = int(usage_info.get("input_tokens", 0))
+    out_tok = int(usage_info.get("output_tokens", 0))
+    cost_usd = round(float(usage_info.get("estimated_cost_usd", 0.0)), 6)
 
     stats = {
         "chunks_per_doc": chunks_per_doc,
@@ -510,9 +534,21 @@ def _build_response(final_state: dict, question: str, force_comparison: bool) ->
         "fallback_used": bool(final_state.get("fallback_used", False)),
         "intent": final_state.get("intent", "rag"),
         "verification_notes": final_state.get("verification_notes", ""),
+        "stage_timings_ms": stage_timings_ms,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "estimated_cost_usd": cost_usd,
     }
     ret_t = float(final_state.get("retrieval_time", 0.0))
     gen_t = float(final_state.get("generation_time", 0.0))
+    log_query_telemetry(
+        intent=str(stats["intent"]),
+        stage_timings_ms=stage_timings_ms,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        estimated_cost_usd=cost_usd,
+        total_ms=(ret_t + gen_t) * 1000.0,
+    )
     return {
         "answer": answer,
         "sources": sources,
@@ -521,7 +557,7 @@ def _build_response(final_state: dict, question: str, force_comparison: bool) ->
         "total_response_time": ret_t + gen_t,
         "standalone_query": final_state.get("standalone_query", question),
         "plan_steps": final_state.get("plan_steps") or [],
-        "agent_trace": final_state.get("agent_trace") or [],
+        "agent_trace": trace,
         "sql_result": final_state.get("sql_result"),
         "web_results": final_state.get("web_results") or [],
         "stats": stats,
@@ -536,11 +572,14 @@ def run_multi_agent_query(
     enable_web_search: bool = False,
 ) -> dict:
     """Invoke the compiled LangGraph workflow and return unified UI/API response data."""
-    with trace_observation("research_query", as_type="chain", input={"question": question}) as obs:
+    with (
+        track_query_usage() as usage,
+        trace_observation("research_query", as_type="chain", input={"question": question}) as obs,
+    ):
         final_state = _get_graph().invoke(
             _initial_state(user_id, question, chat_history, force_comparison, enable_web_search, stream=False)
         )
-        result = _build_response(final_state, question, force_comparison)
+        result = _build_response(final_state, question, force_comparison, usage=usage)
         obs.update(output={"answer": result["answer"][:2000], "intent": result["stats"]["intent"]})
     return result
 
@@ -554,7 +593,10 @@ def stream_multi_agent_query(
 ) -> Iterator[dict]:
     """Yield progress events: step (per agent), token/reset/replace (answer text), then final."""
     final_state: dict = {}
-    with trace_observation("research_query.stream", as_type="chain", input={"question": question}):
+    with (
+        track_query_usage() as usage,
+        trace_observation("research_query.stream", as_type="chain", input={"question": question}),
+    ):
         for mode, chunk in _get_graph().stream(
             _initial_state(user_id, question, chat_history, force_comparison, enable_web_search, stream=True),
             stream_mode=["updates", "custom", "values"],
@@ -568,4 +610,4 @@ def stream_multi_agent_query(
                         yield {"type": "step", "node": node, **trace[-1]}
             elif mode == "values":
                 final_state = chunk
-    yield {"type": "final", "data": _build_response(final_state, question, force_comparison)}
+    yield {"type": "final", "data": _build_response(final_state, question, force_comparison, usage=usage)}

@@ -46,7 +46,7 @@ _UPSERT = text(
 
 
 def hit(key: str, window: Window, limit: int, kind: str, amount: int = 1, message: str | None = None) -> int:
-    """Increment the counter for key in the current window; raise QuotaExceeded past limit."""
+    """Increment the fixed-window counter for key; raise QuotaExceeded past limit."""
     now = datetime.now(UTC)
     window_start = window.start(now)
     expires_at = window_start + timedelta(seconds=window.seconds * 2)
@@ -64,6 +64,34 @@ def hit(key: str, window: Window, limit: int, kind: str, amount: int = 1, messag
             QUOTA_REJECTIONS.labels(kind=kind).inc()
             raise QuotaExceeded(kind, limit, retry_after, message or f"Rate limit exceeded ({limit} per window).")
     return count
+
+
+def hit_sliding(key: str, window: Window, limit: int, kind: str, amount: int = 1, message: str | None = None) -> int:
+    """Sliding-window rate limit using linear interpolation across the previous and current buckets."""
+    now = datetime.now(UTC)
+    window_start = window.start(now)
+    prev_start = window_start - timedelta(seconds=window.seconds)
+    expires_at = window_start + timedelta(seconds=window.seconds * 2)
+    elapsed = (now - window_start).total_seconds()
+    prev_weight = max(0.0, 1.0 - (elapsed / window.seconds))
+
+    with session_scope() as s:
+        prev_count = int(
+            s.scalar(select(RateCounter.count).where(RateCounter.key == key, RateCounter.window_start == prev_start)) or 0
+        )
+        curr_count = int(
+            s.execute(
+                _UPSERT,
+                {"key": key, "window_start": window_start, "amount": amount, "expires_at": expires_at},
+            ).scalar_one()
+        )
+        weighted = prev_count * prev_weight + curr_count
+        if weighted > limit:
+            s.rollback()
+            retry_after = max(1, int(window.seconds - elapsed) + 1)
+            QUOTA_REJECTIONS.labels(kind=kind).inc()
+            raise QuotaExceeded(kind, limit, retry_after, message or f"Rate limit exceeded ({limit} per {window.seconds}s).")
+    return round(weighted)
 
 
 def current(key: str, window: Window) -> int:

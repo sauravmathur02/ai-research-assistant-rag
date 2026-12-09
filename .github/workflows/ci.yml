@@ -57,12 +57,12 @@ jobs:
         with:
           path: ~/.cache/huggingface
           key: hf-models-minilm-v1
-      - name: Retrieval quality gate (real MiniLM + cross-encoder)
+      - name: Retrieval & safety quality gate (real MiniLM + cross-encoder)
         env:
           LLM_PROVIDER: fake
           FAKE_LLM_LATENCY_MS: "0"
         run: |
-          python -m eval.evaluate --min-hit-at-5 0.9 --min-mrr 0.85
+          python -m eval.evaluate --min-hit-at-5 0.9 --min-mrr 0.85 --check-citations --check-sql-safety
           cat eval/results/latest.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()

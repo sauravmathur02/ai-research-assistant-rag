@@ -60,7 +60,58 @@ export interface Source {
   content: string;
   similarity: number;
   keyword_score?: number;
+  rrf_score?: number;
+  page?: number | null;
+  section?: string | null;
   rerank_score?: number;
+}
+
+export interface UploadJob {
+  id: string;
+  name: string;
+  file_type: string;
+  size_bytes: number;
+  status: 'queued' | 'parsing' | 'chunking' | 'indexing' | 'ready' | 'duplicate' | 'failed' | string;
+  chunks: number;
+  rows: number;
+  tables: string[];
+  duplicate_of: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DocumentChunk {
+  chunk_index: number;
+  content: string;
+  page: number | null;
+  section: string | null;
+}
+
+export interface AnalyticsSummary {
+  total_queries: number;
+  total_sessions: number;
+  total_datasets: number;
+  feedback: { helpful: number; not_helpful: number };
+  feedback_reasons: { reason: string; count: number }[];
+  avg_retrieval_time: number;
+  avg_generation_time: number;
+  avg_total_latency: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cost_usd: number;
+  stage_breakdown: { stage: string; avg_ms: number }[];
+  agent_breakdown: { agent: string; runs: number; avg_latency_ms: number }[];
+  recent_queries: {
+    id: number;
+    session_id: string | null;
+    question: string;
+    retrieval_time: number;
+    generation_time: number;
+    created_at: string;
+  }[];
 }
 
 export interface AgentStep {
@@ -92,6 +143,10 @@ export interface AnswerStats {
   intent?: string;
   verification_notes?: string;
   docs_involved_count?: number;
+  stage_timings_ms?: Record<string, number>;
+  input_tokens?: number;
+  output_tokens?: number;
+  estimated_cost_usd?: number;
 }
 
 export interface QueryResponse {
@@ -126,6 +181,7 @@ export interface ChatMessage {
   generation_time: number;
   created_at: string;
   feedback: 1 | -1 | null;
+  feedback_reason?: string | null;
 }
 
 export interface SendOptions {

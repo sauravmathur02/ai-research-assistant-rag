@@ -100,6 +100,13 @@ describe('useChat', () => {
       await result.current.rate(result.current.messages[0], 1);
     });
     expect(result.current.messages[0].feedback).toBe(1);
-    expect(api.sendFeedback).toHaveBeenLastCalledWith(42, 1);
+    expect(api.sendFeedback).toHaveBeenLastCalledWith(42, 1, null);
+
+    await act(async () => {
+      await result.current.rate(result.current.messages[0], -1, 'Wrong citation');
+    });
+    expect(result.current.messages[0].feedback).toBe(-1);
+    expect(result.current.messages[0].feedback_reason).toBe('Wrong citation');
+    expect(api.sendFeedback).toHaveBeenLastCalledWith(42, -1, 'Wrong citation');
   });
 });

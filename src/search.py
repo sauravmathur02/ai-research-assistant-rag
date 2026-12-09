@@ -4,10 +4,11 @@ import time
 
 from ddgs import DDGS
 
-from src.embedding import create_embeddings
+from src.config import get_settings
+from src.embedding import create_embeddings, rerank_scores
 from src.observability import RETRIEVAL_LATENCY
 from src.rag import _distance_to_similarity, compute_keyword_overlap
-from src.vector_store import get_distance_metric, keyword_candidates, search
+from src.vector_store import get_distance_metric, hybrid_search_rrf, keyword_candidates, search
 
 logger = logging.getLogger("ara.search")
 
@@ -52,7 +53,7 @@ _STOP_WORDS = {
 
 
 def extract_query_terms(query: str) -> list[str]:
-    """Return ordered unique meaningful search tokens for highlighting."""
+    """Return ordered unique meaningful search tokens for highlighting and full-text search."""
     tokens = re.findall(r"\b\w+\b", query.lower())
     seen: set[str] = set()
     ordered: list[str] = []
@@ -76,7 +77,7 @@ def search_knowledge_base(
     top_k: int = 10,
     min_similarity: int = 0,
 ) -> dict:
-    """Search indexed document chunks directly without LLM generation."""
+    """Search indexed document chunks directly (hybrid RRF + optional reranking, semantic, or keyword)."""
     clean_query = query.strip()
     query_terms = extract_query_terms(clean_query)
     if not clean_query:
@@ -97,7 +98,6 @@ def search_knowledge_base(
         q_low = clean_query.lower()
         for hit in keyword_candidates(user_id, query_terms or [clean_query], targeted_docs=targeted):
             doc = hit["content"]
-            meta = {"source": hit["source"], "chunk_index": hit["chunk_index"]}
             kw_score = compute_keyword_overlap(clean_query, doc)
             phrase_bonus = 0.25 if q_low in doc.lower() else 0.0
             score = min(1.0, kw_score + phrase_bonus)
@@ -108,8 +108,10 @@ def search_knowledge_base(
                 continue
             candidates.append(
                 {
-                    "source": meta.get("source", "Unknown Document"),
-                    "chunk_index": meta.get("chunk_index", 0),
+                    "source": hit.get("source", "Unknown Document"),
+                    "chunk_index": hit.get("chunk_index", 0),
+                    "page": hit.get("page"),
+                    "section": hit.get("section"),
                     "content": doc,
                     "similarity": sim_pct,
                     "keyword_score": round(kw_score, 3),
@@ -119,31 +121,76 @@ def search_knowledge_base(
             )
         candidates.sort(key=lambda c: c["combined_score"], reverse=True)
         results = candidates[:top_k]
-    else:
+    elif normalized_mode == "semantic":
         query_embedding = create_embeddings([clean_query])[0]
         metric = get_distance_metric()
         fetch_k = max(top_k * 2, 20)
         for hit in search(user_id, query_embedding, k=fetch_k, targeted_docs=targeted):
             doc = hit["content"]
-            meta = {"source": hit["source"], "chunk_index": hit["chunk_index"]}
-            dist = hit.get("distance")
-            sem_sim = _distance_to_similarity(dist, metric)
+            sem_sim = _distance_to_similarity(hit.get("distance"), metric)
             kw_score = compute_keyword_overlap(clean_query, doc)
-            combined = sem_sim if normalized_mode == "semantic" else (sem_sim * 0.6 + kw_score * 0.4)
             sim_pct = int(sem_sim * 100)
             if sim_pct < min_similarity:
                 continue
             candidates.append(
                 {
-                    "source": meta.get("source", "Unknown Document"),
-                    "chunk_index": meta.get("chunk_index", 0),
+                    "source": hit.get("source", "Unknown Document"),
+                    "chunk_index": hit.get("chunk_index", 0),
+                    "page": hit.get("page"),
+                    "section": hit.get("section"),
                     "content": doc,
                     "similarity": sim_pct,
                     "keyword_score": round(kw_score, 3),
+                    "combined_score": round(sem_sim, 4),
+                    "matched_terms": _matched_terms(query_terms, doc),
+                }
+            )
+        candidates.sort(key=lambda c: c["combined_score"], reverse=True)
+        results = candidates[:top_k]
+    else:
+        query_embedding = create_embeddings([clean_query])[0]
+        metric = get_distance_metric()
+        fetch_k = max(top_k * 2, 20)
+        raw_hits = hybrid_search_rrf(
+            user_id,
+            query_embedding,
+            query_terms or [clean_query],
+            k=fetch_k,
+            targeted_docs=targeted,
+        )
+        max_rrf = max((h["rrf_score"] for h in raw_hits), default=1.0) or 1.0
+        for hit in raw_hits:
+            doc = hit["content"]
+            sem_sim = _distance_to_similarity(hit.get("distance"), metric) if hit.get("distance") is not None else 0.0
+            kw_score = compute_keyword_overlap(clean_query, doc)
+            rrf_norm = hit["rrf_score"] / max_rrf
+            combined = 0.55 * rrf_norm + 0.30 * sem_sim + 0.15 * kw_score
+            sim_pct = int(max(sem_sim, kw_score) * 100)
+            if sim_pct < min_similarity:
+                continue
+            candidates.append(
+                {
+                    "source": hit.get("source", "Unknown Document"),
+                    "chunk_index": hit.get("chunk_index", 0),
+                    "page": hit.get("page"),
+                    "section": hit.get("section"),
+                    "content": doc,
+                    "similarity": sim_pct,
+                    "keyword_score": round(kw_score, 3),
+                    "rrf_score": round(hit["rrf_score"], 5),
                     "combined_score": round(combined, 4),
                     "matched_terms": _matched_terms(query_terms, doc),
                 }
             )
+        if get_settings().reranker_enabled and candidates:
+            try:
+                rerank_slice = candidates[: min(len(candidates), max(top_k * 2, 12))]
+                scores = rerank_scores(clean_query, [c["content"] for c in rerank_slice])
+                for cand, score in zip(rerank_slice, scores, strict=True):
+                    cand["rerank_score"] = round(score, 4)
+                    cand["combined_score"] = round(0.7 * score + 0.3 * cand["combined_score"], 4)
+            except Exception as exc:
+                logger.warning("Search cross-encoder rerank failed: %s", exc)
         candidates.sort(key=lambda c: c["combined_score"], reverse=True)
         results = candidates[:top_k]
 

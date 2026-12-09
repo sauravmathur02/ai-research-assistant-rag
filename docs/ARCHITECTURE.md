@@ -149,6 +149,13 @@ holds proxies open, and a client disconnect cancels the worker.
 Retrieved chunks, SQL rows and web snippets are wrapped as data, and both answer prompts tell the
 model to ignore instructions inside the evidence. Citations are parsed back out and scored in evaluation.
 
+## Design Decisions & Trade-offs
+
+- **Section/table-aware chunking & async deduplication**: `src/document_loader.py` and `src/chunker.py` preserve PDF page numbers, headings, and compact DOCX tables (`DEFAULT_CHUNK_SIZE=650`, overlap `120`) instead of naive fixed-size character splits. Uploads queued via `POST /api/documents/upload/async` compute SHA-256 hashes upfront (`src/ingest.py`) to skip duplicate re-embedding and persist job progress (`queued → parsing → chunking → indexing → ready | duplicate | failed`) in `ingestion_jobs`, avoiding request timeouts on free-tier CPU hosts.
+- **Hybrid RRF vs. CPU Cross-Encoder throughput**: Combining dense `pgvector` cosine KNN with Postgres `tsvector` GIN full-text search via Reciprocal Rank Fusion (`hybrid_search_rrf`, `k=60`) lifts retrieval `Hit@1` from `0.92` (`0.948` MRR) to `1.00` (`1.000` MRR) at `61.5 ms` p50 latency over `eval/dataset.json`. Enabling CPU `ms-marco-MiniLM-L-6-v2` reranking adds ~537 ms per query (`598.4 ms` p50) and bottlenecks a 2 vCPU / 4 GB container under 50 concurrent users (`28 s` p50 / `39 s` p95 TTFT vs. `86 ms` p50 / `200 ms` p95 TTFT with `RERANKER_ENABLED=false`, 0 errors in both runs), so cross-encoder reranking stays behind `RERANKER_ENABLED`.
+- **Dual-store tenant isolation**: Postgres enforces foreign-key cascading (`user_id → users.id ON DELETE CASCADE`) and `(user_id, source_name)` filtering on chunks and ingestion jobs, while tabular uploads stay inside isolated per-tenant SQLite workspaces (`workspace_databases`). Every model-generated SQL query runs against a temporary SQLite copy guarded by a lexer/AST `SELECT`/`WITH` validator, `sqlite3.Connection.set_authorizer`, `mode=ro` URI opening, `LIMIT 100`, and a 3s progress timeout (blocking `12/12` injection vectors in `eval/evaluate.py`).
+- **Cold-start readiness & gateway resilience**: `/health/live` serves zero-dependency liveness while `/health/ready` verifies Postgres `SELECT 1`, `pgvector` extension availability, and loaded embedding/rerank models so keep-alive checks and `WakeUpScreen.jsx` avoid routing traffic to warming containers. Upstream Gemini failures trip a thread-safe circuit breaker (`failure_threshold=4`, `cooldown_seconds=45`) and drop cleanly to cited local passages.
+
 ## Observability
 - **Logs**: JSON lines that include `request_id` (propagated from or returned in `X-Request-ID`) and `user_id`.
 - **Metrics** at `/metrics` (optionally bearer-protected):

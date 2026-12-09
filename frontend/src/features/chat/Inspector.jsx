@@ -30,6 +30,7 @@ function SourceItem({ n, source, active, terms }) {
     }
   }, [active]);
   const text = source.content || '';
+  const shown = open || text.length <= 220 ? text : `${text.slice(0, 220)}…`;
   return (
     <li ref={ref} className={`insp-src ${active ? 'active' : ''}`}>
       <div className="insp-src-head">
@@ -41,10 +42,17 @@ function SourceItem({ n, source, active, terms }) {
         <span className="muted mono small">#{source.chunk_index}</span>
         <span className={`sim-badge ${getSimilarityClass(source.similarity)}`}>{source.similarity}%</span>
       </div>
-      {source.rerank_score != null && (
-        <div className="muted small mono">rerank {source.rerank_score.toFixed(3)}</div>
+      {(source.page != null || source.section || source.rerank_score != null || source.rrf_score != null) && (
+        <div className="insp-src-meta mono">
+          {source.page != null && <span>p.{source.page}</span>}
+          {source.section && <span title={source.section}>{source.section}</span>}
+          {source.rerank_score != null && <span>rerank {source.rerank_score.toFixed(3)}</span>}
+          {source.rrf_score != null && <span>rrf {source.rrf_score.toFixed(3)}</span>}
+        </div>
       )}
-      <p className="insp-src-text">{open || text.length <= 220 ? text : `${text.slice(0, 220)}…`}</p>
+      <p className="insp-src-text">
+        <Highlight text={shown} terms={terms} />
+      </p>
       {text.length > 220 && (
         <button type="button" className="link-btn small" onClick={() => setOpen((v) => !v)}>
           {open ? 'Show less' : 'Show full passage'}
@@ -94,7 +102,9 @@ export default function Inspector({ message, live, activeCite, onClose }) {
   const total = (message.retrieval_time + message.generation_time) * 1000;
   const stats = message.stats || {};
   const rewritten = message.standalone_query && message.standalone_query.trim() !== message.question.trim();
-  const terms = queryTerms(` `);
+  const terms = queryTerms(message.standalone_query || message.question || '');
+  const totalTokens = (stats.input_tokens || 0) + (stats.output_tokens || 0);
+  const stages = Object.entries(stats.stage_timings_ms || {});
 
   return (
     <div className="insp">
@@ -114,6 +124,22 @@ export default function Inspector({ message, live, activeCite, onClose }) {
           <label>generation</label>
         </div>
       </div>
+
+      {(totalTokens > 0 || stages.length > 0) && (
+        <div className="insp-scores mono">
+          {totalTokens > 0 && (
+            <span>
+              {stats.input_tokens || 0} in / {stats.output_tokens || 0} out tok
+              {stats.estimated_cost_usd != null && ` · $${stats.estimated_cost_usd.toFixed(4)}`}
+            </span>
+          )}
+          {stages.map(([k, v]) => (
+            <span key={k}>
+              {k.replace(/_ms$/, '')} {Math.round(v)}ms
+            </span>
+          ))}
+        </div>
+      )}
 
       {message.agent_trace.length > 0 && (
         <Section title="Pipeline" aside={stats.intent && <span className="badge badge-chunks">{stats.intent}</span>}>
@@ -144,7 +170,7 @@ export default function Inspector({ message, live, activeCite, onClose }) {
         <Section title={`Sources (${message.sources.length})`}>
           <ol className="insp-srcs">
             {message.sources.map((s, i) => (
-              <SourceItem key={`${s.source}-${s.chunk_index}`} n={i + 1} source={s} active={activeCite === i + 1} />
+              <SourceItem key={`${s.source}-${s.chunk_index}`} n={i + 1} source={s} active={activeCite === i + 1} terms={terms} />
             ))}
           </ol>
         </Section>

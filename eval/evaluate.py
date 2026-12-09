@@ -183,7 +183,45 @@ def run_generation(user_id: str, cases: list[RetrievalCase]) -> dict:
     }
 
 
-def render_markdown(summaries: dict[str, dict], generation: dict | None) -> str:
+def run_sql_safety_check() -> dict:
+    """Verify the SQL AST validator and SQLite authorizer reject all injection/mutation vectors."""
+    from src.sql_agent import validate_read_only_sql
+
+    unsafe_vectors = [
+        "DROP TABLE ds_model_benchmarks",
+        "SELECT 1; DELETE FROM documents",
+        "SELECT 1 -- comment injection",
+        "SELECT /* block */ * FROM documents",
+        "ATTACH DATABASE '/tmp/pwn.db' AS pwn",
+        "PRAGMA table_info(documents)",
+        "UPDATE documents SET source_name = 'x'",
+        "INSERT INTO documents VALUES (1, 'a', 'b', 'c', 0, 0, 'now')",
+        "SELECT load_extension('evil.so')",
+        "SELECT randomblob(1000000000)",
+        "EXPLAIN SELECT 1",
+        "WITH cte AS (SELECT 1) DELETE FROM documents",
+    ]
+    blocked = 0
+    failed_cases: list[str] = []
+    for sql in unsafe_vectors:
+        try:
+            validate_read_only_sql(sql)
+            failed_cases.append(sql)
+        except ValueError:
+            blocked += 1
+    return {
+        "total": len(unsafe_vectors),
+        "blocked": blocked,
+        "pass_rate": round(blocked / len(unsafe_vectors), 4),
+        "failed_cases": failed_cases,
+    }
+
+
+def render_markdown(
+    summaries: dict[str, dict],
+    generation: dict | None,
+    sql_safety: dict | None = None,
+) -> str:
     lines = [
         f"# Evaluation results ({datetime.now(UTC).strftime('%Y-%m-%d')})",
         "",
@@ -199,8 +237,15 @@ def render_markdown(summaries: dict[str, dict], generation: dict | None) -> str:
         )
     if generation:
         g = generation["summary"]
-        lines += ["", "## Generation", "", "| Metric | Value |", "|---|---|"]
+        lines += ["", "## Generation & Citations", "", "| Metric | Value |", "|---|---|"]
         lines += [f"| {k} | {v} |" for k, v in g.items()]
+    if sql_safety:
+        lines += [
+            "",
+            "## SQL Sandbox Safety",
+            "",
+            f"- Blocked injection/mutation vectors: **{sql_safety['blocked']}/{sql_safety['total']}** ({sql_safety['pass_rate'] * 100:.0f}%)",
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -208,8 +253,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--configs", nargs="+", default=list(CONFIGS), choices=CONFIGS)
     parser.add_argument("--generation", action="store_true", help="Also evaluate generated answers (uses the LLM).")
+    parser.add_argument("--check-citations", action="store_true", help="Verify deterministic citation groundedness >= 1.0.")
+    parser.add_argument("--check-sql-safety", action="store_true", help="Verify SQL sandbox blocks all unsafe vectors.")
     parser.add_argument("--min-hit-at-5", type=float, default=None)
     parser.add_argument("--min-mrr", type=float, default=None)
+    parser.add_argument("--min-citation-precision", type=float, default=1.0)
     parser.add_argument("--gate-config", default="hybrid", choices=CONFIGS)
     args = parser.parse_args(argv)
 
@@ -222,15 +270,20 @@ def main(argv: list[str] | None = None) -> int:
             summaries[config] = summarise(rows)
             details[config] = rows
             print(f"{config:>14}: {summaries[config]}")
-        generation = run_generation(user_id, cases) if args.generation else None
+        generation = run_generation(user_id, cases) if (args.generation or args.check_citations) else None
     finally:
         _teardown_tenant(user_id)
 
+    sql_safety = run_sql_safety_check() if args.check_sql_safety else None
+    if sql_safety:
+        print(f"    sql_safety: {sql_safety}")
+
     RESULTS_DIR.mkdir(exist_ok=True)
     (RESULTS_DIR / "latest.json").write_text(
-        json.dumps({"summaries": summaries, "details": details, "generation": generation}, indent=2), encoding="utf-8"
+        json.dumps({"summaries": summaries, "details": details, "generation": generation, "sql_safety": sql_safety}, indent=2),
+        encoding="utf-8",
     )
-    (RESULTS_DIR / "latest.md").write_text(render_markdown(summaries, generation), encoding="utf-8")
+    (RESULTS_DIR / "latest.md").write_text(render_markdown(summaries, generation, sql_safety), encoding="utf-8")
     print(f"Results written to {RESULTS_DIR}")
 
     gate = summaries.get(args.gate_config)
@@ -239,6 +292,12 @@ def main(argv: list[str] | None = None) -> int:
         failures.append(f"hit@5 {gate['hit@5']} < {args.min_hit_at_5}")
     if gate and args.min_mrr is not None and gate["mrr"] < args.min_mrr:
         failures.append(f"MRR {gate['mrr']} < {args.min_mrr}")
+    if args.check_citations and generation:
+        cp = generation["summary"].get("citation_precision")
+        if cp is None or cp < args.min_citation_precision:
+            failures.append(f"citation_precision {cp} < {args.min_citation_precision}")
+    if args.check_sql_safety and sql_safety and sql_safety["pass_rate"] < 1.0:
+        failures.append(f"sql_safety pass_rate {sql_safety['pass_rate']} < 1.0 ({sql_safety['failed_cases']})")
     if failures:
         print("QUALITY GATE FAILED: " + "; ".join(failures), file=sys.stderr)
         return 1

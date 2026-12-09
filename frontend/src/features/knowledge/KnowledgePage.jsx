@@ -1,13 +1,13 @@
 import { useState } from 'react';
-import { Database, FileText, MessageSquare, Table2, Trash2 } from 'lucide-react';
-import { deleteDataset, deleteDocument } from '../../api/client';
+import { Database, FileText, Layers, MessageSquare, Table2, Trash2 } from 'lucide-react';
+import { deleteDataset, deleteDocument, fetchDocumentChunks } from '../../api/client';
 import { href, navigate } from '../../app/routes';
 import { getFileMeta } from '../../components/fileMeta';
 import { SAMPLE_FILES } from '../../content/projectFacts';
 import { useAuth } from '../../state/AuthContext';
 import { useToast } from '../../state/ToastContext';
 import { useWorkspace } from '../../state/WorkspaceContext';
-import { EmptyState, PageHeader, Skeleton, stripExt } from '../../ui/primitives';
+import { Dialog, EmptyState, PageHeader, Skeleton, stripExt } from '../../ui/primitives';
 import UploadPanel from './UploadPanel';
 
 function formatSize(bytes) {
@@ -20,6 +20,24 @@ export default function KnowledgePage() {
   const { user } = useAuth();
   const toast = useToast();
   const [processing, setProcessing] = useState(false);
+  const [chunkDoc, setChunkDoc] = useState(null);
+  const [chunks, setChunks] = useState([]);
+  const [chunksLoading, setChunksLoading] = useState(false);
+
+  async function openChunks(name) {
+    setChunkDoc(name);
+    setChunks([]);
+    setChunksLoading(true);
+    try {
+      const res = await fetchDocumentChunks(name);
+      setChunks(res.chunks || []);
+    } catch (err) {
+      toast.error(err, `Could not load chunks for ${name}.`);
+      setChunkDoc(null);
+    } finally {
+      setChunksLoading(false);
+    }
+  }
 
   function ask(text, options) {
     ws.setDraft({ text, options });
@@ -103,6 +121,9 @@ export default function KnowledgePage() {
                       <td className="mono">{d.chunks}</td>
                       <td className="mono">{formatSize(d.size_bytes)}</td>
                       <td className="cell-actions">
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => openChunks(d.name)}>
+                          <Layers size={13} /> Chunks
+                        </button>
                         <button type="button" className="btn btn-secondary btn-sm" onClick={() => ask(`Summarize the key points of ${stripExt(d.name)}`)}>
                           <MessageSquare size={13} /> Ask
                         </button>
@@ -170,6 +191,29 @@ export default function KnowledgePage() {
           </div>
         )}
       </section>
+
+      {chunkDoc && (
+        <Dialog title={`Indexed chunks · ${chunkDoc}`} width={760} onClose={() => setChunkDoc(null)}>
+          {chunksLoading ? (
+            <Skeleton lines={4} />
+          ) : chunks.length === 0 ? (
+            <EmptyState title="No chunks indexed">This document has no extractable text chunks.</EmptyState>
+          ) : (
+            <div className="chunk-list">
+              {chunks.map((c) => (
+                <article key={c.chunk_index} className="chunk-card">
+                  <div className="chunk-head">
+                    <span className="badge badge-chunks mono">Chunk #{c.chunk_index}</span>
+                    {c.page != null && <span className="muted mono">Page {c.page}</span>}
+                    {c.section && <span className="muted">{c.section}</span>}
+                  </div>
+                  <p className="chunk-body">{c.content}</p>
+                </article>
+              ))}
+            </div>
+          )}
+        </Dialog>
+      )}
     </div>
   );
 }

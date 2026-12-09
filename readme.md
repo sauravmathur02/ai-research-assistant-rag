@@ -1,12 +1,30 @@
 # AI Research Assistant
 
-A Multi-Tenant, Multi-Agent Retrieval-Augmented Generation (RAG) & SQL Analytics Platform built with React 19, Vite, FastAPI, LangGraph, PostgreSQL (`pgvector`), Sentence Transformers, and Google Gemini.
+A Multi-Tenant, Multi-Agent Retrieval-Augmented Generation (RAG) & SQL Analytics Platform built with React 19, TypeScript, Vite, FastAPI, LangGraph, PostgreSQL (`pgvector`), Sentence Transformers, and Google Gemini.
+
+![AI Research Assistant end-to-end demo](docs/demo.gif)
+
+## Measured Benchmarks & System Impact
+
+| Benchmark / Gate | Result | Notes |
+|---|---|---|
+| **Retrieval Quality (`eval/dataset.json`)** | **1.00 Hit@1 · 1.000 MRR** | Hybrid RRF (`pgvector` + `tsvector` FTS) vs. `0.92 Hit@1` / `0.948 MRR` Semantic-only; `61.5 ms` p50 / `73.7 ms` p95 |
+| **Cross-Encoder Rerank (`ms-marco-MiniLM-L-6-v2`)** | **1.00 Hit@1 · 1.000 MRR** | `598.4 ms` p50 / `642.6 ms` p95 single-query CPU retrieval (feature-flagged via `RERANKER_ENABLED`) |
+| **Citation Groundedness (`--check-citations`)** | **1.00 (100%)** | Automated CI check verifying `[Source: ...]` citations map to retrieved context chunks |
+| **SQL Sandbox Safety (`--check-sql-safety`)** | **12/12 (100%)** blocked | AST/lexer `SELECT`/`WITH` gate + SQLite `set_authorizer` + `mode=ro` + 100-row cap & 3s timeout |
+| **Load Test: 50 Concurrent Users (RRF, 60s)** | **2,155 reqs · 37.4 req/s · 0% errors** | `2 vCPU / 4 GB` Docker (`LLM_PROVIDER=fake`): **`86 ms` p50 / `200 ms` p95 TTFT** (`SSE stream: first token`) |
+| **Load Test: 50 Concurrent Users (+Rerank, 90s)** | **538 reqs · 5.9 req/s · 0% errors** | Shows CPU cross-encoder queue saturation (`28 s` p50 / `39 s` p95 TTFT), motivating toggle |
+
+### Key Engineering Highlights
+- Engineered a multi-tenant **Agentic RAG & Text-to-SQL** research platform (FastAPI, LangGraph, React 19 + TypeScript) featuring AST/authorizer-validated SQL sandboxing (**12/12** unsafe vectors blocked), SHA-256 deduplicated async document ingestion, sliding-window rate limits, and SSE streaming with live agent step traces.
+- Improved retrieval `Hit@1` from **92% (`0.948` MRR)** to **100% (`1.000` MRR)** at `61.5 ms` p50 latency via section/table-aware chunking and hybrid `pgvector` + Postgres `tsvector` Reciprocal Rank Fusion with optional cross-encoder reranking, enforced by an automated CI regression gate (`citation_precision >= 1.0`).
+- Instrumented per-stage latency telemetry (`route → retrieve → sql → synthesize → verify`), token/cost tracking, `/health/live` & `/health/ready` checks, and LLM circuit-breaker fallback, sustaining **50 concurrent users with 0% failures (`86 ms` p50 / `200 ms` p95 TTFT, `37.4 req/s`)** on a `2 vCPU / 4 GB` container under Locust load testing.
 
 ## Overview
 
-AI Research Assistant lets guests and registered users upload documents (`PDF`, `DOCX`, `TXT`) and structured datasets (`CSV`, `SQLite`), run hybrid semantic + full-text search, query their data with a read-only Text-to-SQL sandbox, stream multi-agent answers over Server-Sent Events (SSE), and inspect execution traces and grounded citations.
+AI Research Assistant lets visitors launch a zero-friction pre-seeded demo workspace or register an account to upload documents (`PDF`, `DOCX`, `TXT`) and structured datasets (`CSV`, `SQLite`), track async indexing progress, inspect extracted chunks, run hybrid semantic + full-text search, query datasets with a read-only Text-to-SQL sandbox, stream multi-agent answers over Server-Sent Events (SSE), and verify interactive citations and workspace telemetry.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system architecture and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the free-tier production setup (Hugging Face Spaces + Neon Postgres + Cloudflare Pages).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system architecture and design trade-offs, and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the free-tier production deployment guide (Hugging Face Spaces + Neon Postgres + Cloudflare Pages).
 
 ---
 

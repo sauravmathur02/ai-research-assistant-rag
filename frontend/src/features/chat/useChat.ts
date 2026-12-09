@@ -153,18 +153,28 @@ export function useChat({
     [send],
   );
 
-  /** Optimistically record 👍/👎; clicking the active value clears it. */
+  /** Optimistically record 👍/👎 and optional failure tag; clicking active value clears it. */
   const rate = useCallback(
-    async (message: ChatMessage, value: 1 | -1) => {
+    async (message: ChatMessage, value: 1 | -1, reason?: string | null) => {
       if (typeof message.id !== 'number') return;
-      const next = message.feedback === value ? null : value;
-      const patch = (fb: ChatMessage['feedback']) =>
-        setMessages((prev) => prev.map((m) => (m.id === message.id ? { ...m, feedback: fb } : m)));
-      patch(next);
+      const next = reason !== undefined ? value : message.feedback === value ? null : value;
+      const nextReason =
+        reason !== undefined
+          ? message.feedback_reason === reason
+            ? null
+            : reason
+          : next === -1
+            ? (message.feedback_reason ?? null)
+            : null;
+      const patch = (fb: ChatMessage['feedback'], fbReason: string | null) =>
+        setMessages((prev) =>
+          prev.map((m) => (m.id === message.id ? { ...m, feedback: fb, feedback_reason: fbReason } : m)),
+        );
+      patch(next, nextReason);
       try {
-        await sendFeedback(message.id, next ?? 0);
+        await sendFeedback(message.id, next ?? 0, nextReason);
       } catch (err) {
-        patch(message.feedback);
+        patch(message.feedback, message.feedback_reason ?? null);
         onError?.(err, 'Could not save feedback.');
       }
     },

@@ -5,7 +5,9 @@ from fastapi import APIRouter, HTTPException
 from src.api.deps import CurrentUser, UserApiKey
 from src.api.routes.query import charge_daily_query
 from src.api.schemas import FeedbackRequest, SearchRequest, SessionCreateRequest, SessionRenameRequest, SqlRequest
+from src.config import get_settings
 from src.llm import use_api_key
+from src.quotas import MINUTE, hit_sliding
 from src.search import search_knowledge_base, web_search
 from src.sql_agent import execute_read_only_sql, get_sql_schema_summary, run_text_to_sql
 from src.sql_store import (
@@ -51,9 +53,9 @@ def update_session(session_id: str, body: SessionRenameRequest, principal: Curre
 
 @router.post("/messages/{message_id}/feedback")
 def message_feedback(message_id: int, body: FeedbackRequest, principal: CurrentUser) -> dict:
-    if not set_message_feedback(principal.user_id, message_id, body.value):
+    if not set_message_feedback(principal.user_id, message_id, body.value, reason=body.reason):
         raise HTTPException(status_code=404, detail="Message not found.")
-    return {"ok": True, "feedback": body.value or None}
+    return {"ok": True, "feedback": body.value or None, "reason": body.reason if body.value == -1 else None}
 
 
 @router.delete("/sessions/{session_id}")
@@ -90,6 +92,8 @@ def sql_schema(principal: CurrentUser) -> dict:
 @router.post("/sql")
 def run_sql(body: SqlRequest, principal: CurrentUser, api_key: UserApiKey) -> dict:
     if body.sql and body.sql.strip():
+        settings = get_settings()
+        hit_sliding(f"rpm:{principal.user_id}", MINUTE, settings.requests_per_minute, kind="rate_limit")
         result = execute_read_only_sql(principal.user_id, body.sql)
         result["mode"] = "direct"
         return result

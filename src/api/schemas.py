@@ -69,6 +69,7 @@ class SessionRenameRequest(BaseModel):
 
 class FeedbackRequest(BaseModel):
     value: Literal[-1, 0, 1]
+    reason: str | None = Field(default=None, max_length=64)
 
 
 class SearchRequest(BaseModel):

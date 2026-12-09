@@ -15,23 +15,23 @@ export const SAMPLE_FILES = ['rag_overview.txt', 'vector_databases.txt', 'llm_ag
 export const METRICS = [
   {
     value: '1.00',
-    label: 'Hit@1 with hybrid retrieval',
-    detail: '24 labelled questions over the sample corpus (eval/dataset.json). Semantic-only scores 0.92.',
+    label: 'Hit@1 & MRR with Hybrid RRF',
+    detail: '26 cases in eval/dataset.json over sample_data/; Semantic-only scores 0.92 Hit@1 and 0.948 MRR.',
   },
   {
-    value: '74',
-    label: 'backend tests + frontend tests',
-    detail: 'pytest against real Postgres + pgvector, Vitest for UI logic, a Playwright end-to-end test. All run in GitHub Actions.',
+    value: '105',
+    label: 'backend + frontend tests',
+    detail: '84 pytest against Postgres + pgvector, 20 Vitest UI tests, and Playwright E2E — automated in GitHub Actions.',
   },
   {
-    value: '50',
-    label: 'concurrent users, 0 errors',
-    detail: 'Locust: 50 simulated users for 3 minutes, 882 requests, on a 2 vCPU container.',
+    value: '200 ms',
+    label: 'p95 TTFT · 50 concurrent users',
+    detail: 'Locust on 2 vCPU / 4 GB Docker: 2,155 requests (37.4 req/s, 0 failures) with Hybrid RRF in 60s.',
   },
   {
-    value: '₹0',
-    label: 'hosting cost',
-    detail: 'Hugging Face Spaces (API), Neon Postgres (data), Cloudflare Pages (UI). No card on file.',
+    value: '12/12',
+    label: 'SQL safety vectors blocked',
+    detail: 'AST/lexer statement validator, SQLite set_authorizer + mode=ro, 100-row cap, and 3s progress timeout.',
   },
 ];
 
@@ -100,15 +100,15 @@ export const DECISIONS = [
 ];
 
 export const EVAL_ROWS = [
-  { config: 'Semantic only', hit1: '0.92', hit5: '0.96', mrr: '0.938', p50: '56 ms' },
-  { config: 'Hybrid', hit1: '1.00', hit5: '1.00', mrr: '1.000', p50: '61 ms' },
-  { config: 'Hybrid + cross-encoder', hit1: '1.00', hit5: '1.00', mrr: '1.000', p50: '83 ms' },
+  { config: 'Semantic only', hit1: '0.92', hit5: '1.00', mrr: '0.948', p50: '63.3 ms' },
+  { config: 'Hybrid RRF', hit1: '1.00', hit5: '1.00', mrr: '1.000', p50: '66.1 ms' },
+  { config: 'Hybrid RRF + cross-encoder', hit1: '1.00', hit5: '1.00', mrr: '1.000', p50: '602.4 ms' },
 ];
 
 export const LOAD_TEST = {
-  summary: '50 simulated users for 3 minutes against the production Docker image capped at 2 vCPU: 882 requests, 0 errors.',
+  summary: '50 simulated users against a 2 vCPU / 4 GB Docker container: 2,155 requests at 37.4 req/s, 86 ms p50 / 200 ms p95 TTFT, 0 errors (Hybrid RRF).',
   caveat:
-    'Under that load the container was CPU-bound by the local embedding and reranking models, so the median answer time rose to about 30 s. With one user, an answer takes about 0.5 s (with a simulated LLM).',
+    'With the CPU cross-encoder enabled at the same 50-user concurrency, CPU inference queues (538 requests, 0 errors, 28 s p50 / 39 s p95 TTFT), motivating the config flag.',
 };
 
 export const WORKFLOW_INPUTS = [
@@ -128,9 +128,9 @@ export const WORKFLOW_INPUTS = [
   },
   {
     id: 'hybrid',
-    title: 'pgvector + full-text',
-    sub: '0.6 semantic + 0.4 keyword',
-    detail: 'Hybrid search combines pgvector cosine similarity with PostgreSQL tsvector GIN indexing and optional cross-encoder reranking.',
+    title: 'pgvector + full-text RRF',
+    sub: 'Reciprocal Rank Fusion',
+    detail: 'Hybrid search fuses pgvector cosine similarity with PostgreSQL tsvector GIN ranking via RRF plus optional cross-encoder reranking.',
     badge: '1.00 Hit@1',
   },
   {

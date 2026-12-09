@@ -17,7 +17,8 @@ from src.api.schemas import QueryRequest
 from src.auth import Principal
 from src.config import get_settings
 from src.llm import LLMQuotaError, use_api_key
-from src.quotas import DAY, hit
+from src.observability import track_query_usage
+from src.quotas import DAY, MINUTE, hit, hit_sliding
 from src.rag import ask_question
 from src.sql_store import save_chat_turn
 
@@ -28,19 +29,33 @@ HEARTBEAT_SECONDS = 15.0
 
 
 def charge_daily_query(principal: Principal, api_key: str | None) -> None:
-    """Daily question quota per user; bring-your-own-key users are exempt."""
+    """Sliding-window RPM guard plus daily question quota (BYO-key exempt from daily quota)."""
+    settings = get_settings()
+    hit_sliding(
+        f"rpm:{principal.user_id}",
+        MINUTE,
+        settings.requests_per_minute,
+        kind="rate_limit",
+        message=f"Rate limit exceeded ({settings.requests_per_minute} requests per minute).",
+    )
     if api_key:
         return
-    settings = get_settings()
     limit = settings.guest_daily_queries if principal.is_guest else settings.user_daily_queries
     hint = " Add your own free Gemini API key in Settings to keep going." if settings.allow_user_api_keys else ""
     hit(f"q:{principal.user_id}", DAY, limit, kind="daily_queries", message=f"Daily question limit ({limit}) reached.{hint}")
 
 
 def _single_pass(principal: Principal, req: QueryRequest, history: list[dict]) -> dict:
-    answer, sources, ret_t, gen_t, standalone, stats = ask_question(
-        principal.user_id, req.question, chat_history=history, force_comparison=req.force_comparison
-    )
+    with track_query_usage() as usage:
+        answer, sources, ret_t, gen_t, standalone, stats = ask_question(
+            principal.user_id, req.question, chat_history=history, force_comparison=req.force_comparison
+        )
+    stats = {
+        **(stats or {}),
+        "input_tokens": int(usage.get("input_tokens", 0)),
+        "output_tokens": int(usage.get("output_tokens", 0)),
+        "estimated_cost_usd": round(float(usage.get("estimated_cost_usd", 0.0)), 6),
+    }
     return {
         "answer": answer,
         "sources": sources,

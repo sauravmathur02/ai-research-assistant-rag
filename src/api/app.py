@@ -20,7 +20,7 @@ from src.api.routes import auth as auth_routes
 from src.api.routes import documents, query, workspace
 from src.auth import AuthError
 from src.config import get_settings
-from src.db import ping
+from src.db import get_engine, ping
 from src.llm import LLMQuotaError, get_model_name, is_api_configured
 from src.observability import HTTP_LATENCY, HTTP_REQUESTS, configure_logging, flush_tracing, init_sentry, request_id_var
 from src.quotas import QuotaExceeded
@@ -161,6 +161,7 @@ def create_app() -> FastAPI:
         return JSONResponse({"detail": "Internal server error.", "request_id": request_id_var.get()}, status_code=500)
 
     @app.get("/api/health", tags=["system"])
+    @app.get("/health/live", tags=["system"])
     def health() -> dict:
         """Liveness: the process is up. Cheap and dependency-free."""
         return {
@@ -171,16 +172,26 @@ def create_app() -> FastAPI:
             "llm_configured": is_api_configured(),
             "embedding_model": "all-MiniLM-L6-v2",
             "reranker_enabled": settings.reranker_enabled,
-            "retrieval_strategy": "LangGraph Multi-Agent + pgvector Hybrid Search + SQL Sandbox",
+            "retrieval_strategy": "LangGraph Multi-Agent + pgvector Hybrid RRF + SQL Sandbox",
             "uptime_seconds": int(time.time() - _state["started_at"]),
         }
 
     @app.get("/api/ready", tags=["system"])
+    @app.get("/health/ready", tags=["system"])
     def ready() -> JSONResponse:
-        """Readiness: database reachable and models loaded."""
+        """Readiness: Postgres reachable, pgvector extension loaded, and models ready."""
+        from sqlalchemy import text
+
         db_ok = ping()
-        body = {"database": db_ok, "models": _state["models_ready"]}
-        ok = db_ok and (_state["models_ready"] or settings.environment == "test")
+        vector_ok = False
+        if db_ok:
+            try:
+                with get_engine().connect() as conn:
+                    vector_ok = bool(conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")).scalar())
+            except Exception:
+                vector_ok = False
+        body = {"database": db_ok, "vector_store": vector_ok, "models": _state["models_ready"]}
+        ok = db_ok and vector_ok and (_state["models_ready"] or settings.environment == "test")
         return JSONResponse({"status": "ready" if ok else "starting", **body}, status_code=200 if ok else 503)
 
     @app.get("/metrics", include_in_schema=False)
@@ -201,7 +212,7 @@ def create_app() -> FastAPI:
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def serve_spa(full_path: str):
-        if full_path == "api" or full_path.startswith("api/"):
+        if full_path == "api" or full_path.startswith("api/") or full_path.startswith("health/"):
             raise HTTPException(status_code=404, detail="API route not found.")
         if FRONTEND_DIST.is_dir():
             dist_root = FRONTEND_DIST.resolve()

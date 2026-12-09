@@ -1,17 +1,24 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, CircleAlert, Copy, Eye, FileUp, Loader2, RefreshCw, Upload, X } from 'lucide-react';
-import { previewDocuments, uploadDocuments } from '../../api/client';
+import { fetchDocuments, fetchUploadJobs, previewDocuments, uploadDocumentsAsync } from '../../api/client';
 import { getFileMeta } from '../../components/fileMeta';
 import { useToast } from '../../state/ToastContext';
 
 const ACCEPT = '.pdf,.docx,.txt,.csv,.sqlite,.db';
 const MAX_FILES = 5;
 const MAX_BYTES = 5 * 1024 * 1024;
+const ACTIVE_STATUSES = new Set(['queued', 'parsing', 'chunking', 'indexing']);
 
 const STATUS = {
+  queued: { icon: Loader2, cls: 'run', label: 'Queued', spin: true },
+  parsing: { icon: Loader2, cls: 'run', label: 'Parsing…', spin: true },
+  chunking: { icon: Loader2, cls: 'run', label: 'Chunking…', spin: true },
+  indexing: { icon: Loader2, cls: 'run', label: 'Indexing…', spin: true },
+  ready: { icon: CheckCircle2, cls: 'ok', label: 'Indexed' },
   indexed: { icon: CheckCircle2, cls: 'ok', label: 'Indexed' },
   replaced: { icon: RefreshCw, cls: 'ok', label: 'Replaced' },
   duplicate: { icon: Copy, cls: 'warn', label: 'Duplicate' },
+  failed: { icon: CircleAlert, cls: 'err', label: 'Failed' },
   error: { icon: CircleAlert, cls: 'err', label: 'Failed' },
 };
 
@@ -21,11 +28,14 @@ const kb = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${
 export default function UploadPanel({ onUploaded }) {
   const toast = useToast();
   const inputRef = useRef(null);
+  const pollRef = useRef(null);
   const [files, setFiles] = useState([]);
   const [over, setOver] = useState(false);
   const [previews, setPreviews] = useState({});
   const [results, setResults] = useState({});
   const [busy, setBusy] = useState(null); // 'preview' | 'upload' | null
+
+  useEffect(() => () => clearInterval(pollRef.current), []);
 
   function addFiles(list) {
     const incoming = [...list];
@@ -53,18 +63,46 @@ export default function UploadPanel({ onUploaded }) {
     }
   }
 
+  async function finishJobs(finalJobs) {
+    clearInterval(pollRef.current);
+    pollRef.current = null;
+    const byName = new Map(finalJobs.map((j) => [j.name, j]));
+    const ok = finalJobs.filter((j) => j.status === 'ready' || j.status === 'duplicate').length;
+    if (ok) toast.success(`${ok} file${ok === 1 ? '' : 's'} processed in your workspace.`);
+    setFiles((prev) => prev.filter((f) => byName.get(f.name)?.status === 'failed'));
+    try {
+      onUploaded(await fetchDocuments());
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function upload() {
+    clearInterval(pollRef.current);
     setBusy('upload');
     try {
-      const res = await uploadDocuments(files);
-      setResults(Object.fromEntries(res.results.map((r) => [r.name, r])));
-      const ok = res.results.filter((r) => r.status !== 'error').length;
-      if (ok) toast.success(`${ok} file${ok === 1 ? '' : 's'} added to your workspace.`);
-      setFiles((prev) => prev.filter((f) => res.results.find((r) => r.name === f.name)?.status === 'error'));
-      onUploaded(res);
+      const { jobs } = await uploadDocumentsAsync(files);
+      setResults(Object.fromEntries(jobs.map((j) => [j.name, j])));
+      const trackedIds = new Set(jobs.map((j) => j.id));
+      if (!jobs.some((j) => ACTIVE_STATUSES.has(j.status))) {
+        await finishJobs(jobs);
+        return;
+      }
+      pollRef.current = setInterval(async () => {
+        try {
+          const latest = await fetchUploadJobs();
+          const tracked = latest.jobs.filter((j) => trackedIds.has(j.id));
+          if (!tracked.length) return;
+          setResults(Object.fromEntries(tracked.map((j) => [j.name, j])));
+          if (!tracked.some((j) => ACTIVE_STATUSES.has(j.status))) {
+            await finishJobs(tracked);
+          }
+        } catch {
+          // Transient poll error; next tick retries.
+        }
+      }, 650);
     } catch (err) {
       toast.error(err, 'Upload failed.');
-    } finally {
       setBusy(null);
     }
   }
@@ -113,7 +151,7 @@ export default function UploadPanel({ onUploaded }) {
                   <span className="spacer" />
                   {st && (
                     <span className={`file-status ${st.cls}`}>
-                      <st.icon size={14} /> {st.label}
+                      <st.icon size={14} className={st.spin ? 'spin' : undefined} /> {st.label}
                       {result.chunks > 0 && ` · ${result.chunks} chunks`}
                       {result.rows > 0 && ` · ${result.rows} rows`}
                     </span>

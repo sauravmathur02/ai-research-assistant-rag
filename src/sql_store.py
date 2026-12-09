@@ -62,13 +62,14 @@ def rename_session(user_id: str, session_id: str, title: str) -> dict | None:
         return _session_dict(sess)
 
 
-def set_message_feedback(user_id: str, message_id: int, value: int) -> bool:
-    """Record 1 (helpful), -1 (not helpful) or 0 (clear) on the tenant's own message."""
+def set_message_feedback(user_id: str, message_id: int, value: int, reason: str | None = None) -> bool:
+    """Record 1 (helpful), -1 (not helpful) or 0 (clear) plus optional failure tag on own message."""
     with session_scope() as s:
         msg = s.scalar(select(Message).where(Message.id == message_id, Message.user_id == user_id))
         if msg is None:
             return False
         msg.feedback = value or None
+        msg.feedback_reason = reason.strip()[:64] if value == -1 and reason and reason.strip() else None
         return True
 
 
@@ -94,6 +95,7 @@ def _message_dict(m: Message) -> dict:
         "retrieval_time": m.retrieval_time,
         "generation_time": m.generation_time,
         "feedback": m.feedback,
+        "feedback_reason": m.feedback_reason,
         "total_response_time": m.retrieval_time + m.generation_time,
         "created_at": _iso(m.created_at),
     }
@@ -193,6 +195,13 @@ def clear_all_records(user_id: str) -> None:
         s.execute(delete(ChatSession).where(ChatSession.user_id == user_id))
 
 
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = min(len(sorted_vals) - 1, max(0, int(len(sorted_vals) * pct) - 1))
+    return sorted_vals[idx]
+
+
 # --- Analytics ---------------------------------------------------------------------------
 def get_analytics_summary(user_id: str) -> dict:
     with session_scope() as s:
@@ -217,6 +226,15 @@ def get_analytics_summary(user_id: str) -> dict:
             .where(Message.user_id == user_id, Message.feedback.is_not(None))
             .group_by(Message.feedback)
         ).all()
+        reason_rows = s.execute(
+            select(Message.feedback_reason, func.count(Message.id))
+            .where(Message.user_id == user_id, Message.feedback == -1, Message.feedback_reason.is_not(None))
+            .group_by(Message.feedback_reason)
+            .order_by(func.count(Message.id).desc())
+        ).all()
+        msg_stats_rows = s.execute(
+            select(Message.retrieval_time + Message.generation_time, Message.stats).where(Message.user_id == user_id)
+        ).all()
         recent = s.execute(
             select(
                 Message.id,
@@ -231,6 +249,22 @@ def get_analytics_summary(user_id: str) -> dict:
             .limit(8)
         ).all()
 
+    latencies_ms = sorted(float(t or 0.0) * 1000.0 for t, _ in msg_stats_rows)
+    total_in_tokens = 0
+    total_out_tokens = 0
+    total_cost_usd = 0.0
+    stage_totals: dict[str, list[float]] = {}
+    for _, st in msg_stats_rows:
+        if not isinstance(st, dict):
+            continue
+        total_in_tokens += int(st.get("input_tokens") or 0)
+        total_out_tokens += int(st.get("output_tokens") or 0)
+        total_cost_usd += float(st.get("estimated_cost_usd") or 0.0)
+        timings = st.get("stage_timings_ms")
+        if isinstance(timings, dict):
+            for k, v in timings.items():
+                stage_totals.setdefault(str(k), []).append(float(v or 0.0))
+
     return {
         "total_queries": int(agg[0]),
         "total_sessions": int(sessions_count or 0),
@@ -239,9 +273,18 @@ def get_analytics_summary(user_id: str) -> dict:
             "helpful": int(sum(n for v, n in feedback_rows if v == 1)),
             "not_helpful": int(sum(n for v, n in feedback_rows if v == -1)),
         },
+        "feedback_reasons": [{"reason": r, "count": int(c)} for r, c in reason_rows],
         "avg_retrieval_time": round(float(agg[1]), 3),
         "avg_generation_time": round(float(agg[2]), 3),
         "avg_total_latency": round(float(agg[3]), 3),
+        "p50_latency_ms": round(_percentile(latencies_ms, 0.50), 1),
+        "p95_latency_ms": round(_percentile(latencies_ms, 0.95), 1),
+        "total_input_tokens": total_in_tokens,
+        "total_output_tokens": total_out_tokens,
+        "total_cost_usd": round(total_cost_usd, 6),
+        "stage_breakdown": [
+            {"stage": st, "avg_ms": round(sum(vals) / len(vals), 1)} for st, vals in sorted(stage_totals.items())
+        ],
         "agent_breakdown": [
             {"agent": name, "runs": int(runs), "avg_latency_ms": round(float(avg), 1)} for name, runs, avg in agent_rows
         ],

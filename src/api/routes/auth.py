@@ -7,7 +7,7 @@ from src.api.deps import CurrentUser, client_ip
 from src.api.schemas import GuestRequest, LoginRequest, RefreshRequest, RegisterRequest, TokenResponse
 from src.config import get_settings
 from src.models import User
-from src.quotas import DAY, MINUTE, current, hit
+from src.quotas import DAY, MINUTE, current, hit, hit_sliding
 from src.workspace import seed_workspace_from_template
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -35,7 +35,7 @@ def _tokens(user: User) -> TokenResponse:
 
 
 def _throttle(request: Request, bucket: str) -> None:
-    hit(
+    hit_sliding(
         f"{bucket}:{client_ip(request)}",
         MINUTE,
         get_settings().auth_attempts_per_minute,

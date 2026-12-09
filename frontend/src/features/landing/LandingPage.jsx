@@ -116,7 +116,7 @@ export default function LandingPage() {
             <div className="lp-hero-actions">
               <button type="button" className="lp-pill-cta" onClick={tryDemo} disabled={pending}>
                 {pending ? <span className="spinner" /> : <PlayCircle size={18} />}
-                {user ? 'Continue to your workspace' : 'Try the live demo'}
+                {user ? 'Continue to your workspace' : 'Launch Demo Workspace'}
               </button>
               <div className="lp-hero-links">
                 {!user ? (

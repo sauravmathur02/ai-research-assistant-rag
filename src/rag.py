@@ -13,7 +13,7 @@ from src.llm import (
     rephrase_query,
 )
 from src.observability import RETRIEVAL_LATENCY
-from src.vector_store import get_distance_metric, get_uploaded_documents, search
+from src.vector_store import get_distance_metric, get_uploaded_documents, hybrid_search_rrf
 
 logger = logging.getLogger("ara.rag")
 
@@ -125,12 +125,13 @@ def retrieve_relevant_chunks(
     targeted_docs: list[str] | None = None,
     comparison_mode: bool = False,
 ) -> tuple[list[dict], float]:
-    """Retrieve tenant chunks via pgvector, then hybrid-rerank (semantic + keyword [+ cross-encoder])."""
+    """Retrieve tenant chunks via RRF (dense pgvector + Postgres FTS) [+ optional cross-encoder]."""
     targeted = targeted_docs or []
     start_retrieval = time.perf_counter()
     query_embedding = create_embeddings([standalone_question])[0]
+    query_terms = [t for t in re.findall(r"\b\w+\b", standalone_question.lower()) if len(t) > 2]
     distance_metric = get_distance_metric()
-    k_total = 20 if comparison_mode else 10
+    k_total = 20 if comparison_mode else 12
 
     hits: list[dict] = []
     if len(targeted) > 1:
@@ -138,12 +139,13 @@ def retrieve_relevant_chunks(
         k_per_doc = max(5 if comparison_mode else 3, k_total // len(targeted))
         for doc in targeted:
             try:
-                hits.extend(search(user_id, query_embedding, k=k_per_doc, targeted_docs=[doc]))
+                hits.extend(hybrid_search_rrf(user_id, query_embedding, query_terms, k=k_per_doc, targeted_docs=[doc]))
             except Exception as e:
-                logger.error("Vector search failed for document '%s': %s", doc, e)
+                logger.error("Hybrid search failed for document '%s': %s", doc, e)
     else:
-        hits = search(user_id, query_embedding, k=k_total, targeted_docs=targeted)
+        hits = hybrid_search_rrf(user_id, query_embedding, query_terms, k=k_total, targeted_docs=targeted)
 
+    max_rrf = max((h.get("rrf_score", 0.0) for h in hits), default=1.0) or 1.0
     candidates = []
     seen_chunk_keys = set()
     for hit in hits:
@@ -151,17 +153,21 @@ def retrieve_relevant_chunks(
         if chunk_key in seen_chunk_keys:
             continue
         seen_chunk_keys.add(chunk_key)
-        similarity = _distance_to_similarity(hit.get("distance"), distance_metric)
+        similarity = _distance_to_similarity(hit.get("distance"), distance_metric) if hit.get("distance") is not None else 0.0
         keyword_score = compute_keyword_overlap(standalone_question, hit["content"])
-        alpha = 0.4
+        rrf_norm = float(hit.get("rrf_score", 0.0)) / max_rrf
+        combined = 0.50 * rrf_norm + 0.30 * similarity + 0.20 * keyword_score
         candidates.append(
             {
                 "source": hit["source"],
                 "chunk_index": hit["chunk_index"],
+                "page": hit.get("page"),
+                "section": hit.get("section"),
                 "content": hit["content"],
-                "similarity": int(similarity * 100),
+                "similarity": int(max(similarity, keyword_score) * 100),
                 "keyword_score": round(keyword_score, 3),
-                "combined_score": similarity * (1.0 - alpha) + keyword_score * alpha,
+                "rrf_score": round(float(hit.get("rrf_score", 0.0)), 5),
+                "combined_score": combined,
             }
         )
 
@@ -172,7 +178,7 @@ def retrieve_relevant_chunks(
                 cand["rerank_score"] = round(score, 4)
                 cand["combined_score"] = 0.7 * score + 0.3 * cand["combined_score"]
         except Exception as e:
-            logger.warning("Cross-encoder rerank failed, keeping hybrid scores: %s", e)
+            logger.warning("Cross-encoder rerank failed, keeping RRF scores: %s", e)
 
     retrieval_time = time.perf_counter() - start_retrieval
     RETRIEVAL_LATENCY.labels(mode="rag").observe(retrieval_time)
@@ -205,6 +211,9 @@ def retrieve_relevant_chunks(
             "content": cand["content"],
             "similarity": cand["similarity"],
             "keyword_score": cand["keyword_score"],
+            "rrf_score": cand["rrf_score"],
+            **({"page": cand["page"]} if cand.get("page") is not None else {}),
+            **({"section": cand["section"]} if cand.get("section") else {}),
             **({"rerank_score": cand["rerank_score"]} if "rerank_score" in cand else {}),
         }
         for cand in top_candidates
