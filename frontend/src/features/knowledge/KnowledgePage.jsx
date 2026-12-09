@@ -2,13 +2,13 @@ import { useState } from 'react';
 import { Database, FileText, MessageSquare, Table2, Trash2 } from 'lucide-react';
 import { deleteDataset, deleteDocument } from '../../api/client';
 import { href, navigate } from '../../app/routes';
-import DocumentsTab from '../../components/DocumentsTab';
 import { getFileMeta } from '../../components/fileMeta';
 import { SAMPLE_FILES } from '../../content/projectFacts';
 import { useAuth } from '../../state/AuthContext';
 import { useToast } from '../../state/ToastContext';
 import { useWorkspace } from '../../state/WorkspaceContext';
 import { EmptyState, PageHeader, Skeleton, stripExt } from '../../ui/primitives';
+import UploadPanel from './UploadPanel';
 
 function formatSize(bytes) {
   if (!bytes) return '–';
@@ -58,18 +58,11 @@ export default function KnowledgePage() {
       <PageHeader title="Knowledge" subtitle="Documents are chunked and embedded for chat and search. CSV and SQLite files become SQL tables." />
 
       <div className="card">
-        <DocumentsTab
-          documents={ws.documents}
-          datasets={ws.datasets}
-          processing={processing}
-          setProcessing={setProcessing}
-          onDocumentsUpdated={(payload) => {
+        <UploadPanel
+          onUploaded={(payload) => {
             ws.applyDocuments(payload);
             ws.refresh();
           }}
-          onDeleteDocument={removeDocument}
-          onDeleteDataset={removeDataset}
-          showLibrary={false}
         />
         <p className="muted small" style={{ marginTop: '0.75rem' }}>
           {limits}

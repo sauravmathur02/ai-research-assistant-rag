@@ -15,6 +15,7 @@ chroma_db_eval/
 data/
 frontend/node_modules/
 frontend/dist/
+frontend/test-results/
 loadtest/results/
 eval/results/
 docs/

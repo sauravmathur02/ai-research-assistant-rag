@@ -159,7 +159,7 @@ def _call_provider(prompt: str, purpose: str) -> str:
     response = _gemini_client(api_key).models.generate_content(
         model=settings.gemini_model,
         contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.2),
+        config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=settings.llm_max_output_tokens),
     )
     text = response.text
     if not text:
@@ -181,11 +181,28 @@ def _stream_provider(prompt: str, purpose: str) -> Iterator[str]:
     stream = _gemini_client(api_key).models.generate_content_stream(
         model=settings.gemini_model,
         contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.2),
+        config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=settings.llm_max_output_tokens),
     )
     for chunk in stream:
         if chunk.text:
             yield chunk.text
+
+
+# --- Runaway output guard -----------------------------------------------------------
+def looks_degenerate(text: str) -> bool:
+    """True when the tail is filler: small models sometimes pad markdown tables with dashes/spaces forever."""
+    if len(text) < 1500:
+        return False
+    tail = text[-600:]
+    return len(set(tail.replace(" ", "").replace("\n", ""))) <= 4
+
+
+def _clean_answer(text: str) -> str:
+    """Trim filler padding and enforce the answer length cap."""
+    limit = get_settings().llm_max_answer_chars
+    if looks_degenerate(text):
+        text = text.rstrip(" -|:\n\t")
+    return text[:limit]
 
 
 # --- Cache & global cap -------------------------------------------------------------
@@ -280,7 +297,8 @@ def generate_text(prompt: str, purpose: str = "generic", use_cache: bool = True)
                 time.sleep(delay)
                 delay *= 2
 
-    if use_cache:
+    text = _clean_answer(text)
+    if use_cache and text:
         _cache_put(key, text)
     return text
 
@@ -296,11 +314,20 @@ def stream_text(prompt: str, purpose: str = "answer") -> Iterator[str]:
 
     _charge_global_budget()
     parts: list[str] = []
+    size = 0
+    truncated = False
+    max_chars = get_settings().llm_max_answer_chars
     start = time.perf_counter()
     with trace_observation(f"llm.{purpose}.stream", as_type="generation", model=get_model_name(), input=prompt) as obs:
         try:
             for piece in _stream_provider(prompt, purpose):
                 parts.append(piece)
+                size += len(piece)
+                # Stop paying for (and rendering) runaway output: hard length cap or filler detected.
+                if size > max_chars or (size > 1500 and looks_degenerate("".join(parts))):
+                    truncated = True
+                    LLM_CALLS.labels(purpose=purpose, outcome="truncated").inc()
+                    break
                 yield piece
         except LLMUnavailableError:
             LLM_CALLS.labels(purpose=purpose, outcome="unavailable").inc()
@@ -310,11 +337,11 @@ def stream_text(prompt: str, purpose: str = "answer") -> Iterator[str]:
             if _is_quota_error(exc):
                 raise LLMQuotaError("Gemini API quota exceeded. Please wait a moment and retry.") from exc
             raise LLMUnavailableError(f"LLM stream failed: {exc}") from exc
-        full = "".join(parts)
-        obs.update(output=full)
+        full = _clean_answer("".join(parts))
+        obs.update(output=full, metadata={"truncated": truncated})
     LLM_LATENCY.labels(purpose=purpose).observe(time.perf_counter() - start)
     LLM_CALLS.labels(purpose=purpose, outcome="ok").inc()
-    if full:
+    if full and not truncated:
         _cache_put(key, full)
 
 

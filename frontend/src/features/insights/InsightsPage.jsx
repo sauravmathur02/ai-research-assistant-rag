@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Activity, Clock, Database, MessagesSquare } from 'lucide-react';
+import { Activity, Clock, MessagesSquare, ThumbsUp } from 'lucide-react';
 import { fetchAnalyticsHistory } from '../../api/client';
 import { href, navigate } from '../../app/routes';
 import { useToast } from '../../state/ToastContext';
@@ -62,7 +62,12 @@ export default function InsightsPage() {
             <Kpi icon={MessagesSquare} label="Questions" value={data.total_queries} sub={`${data.total_sessions} chats`} />
             <Kpi icon={Clock} label="Avg. response" value={formatMs(data.avg_total_latency * 1000)} />
             <Kpi icon={Activity} label="Avg. retrieval" value={formatMs(data.avg_retrieval_time * 1000)} />
-            <Kpi icon={Database} label="Datasets" value={data.total_datasets} sub={`${ws.documents.length} documents`} />
+            <Kpi
+              icon={ThumbsUp}
+              label="Rated helpful"
+              value={data.feedback?.helpful + data.feedback?.not_helpful ? `${Math.round((100 * data.feedback.helpful) / (data.feedback.helpful + data.feedback.not_helpful))}%` : '–'}
+              sub={`${data.feedback?.helpful ?? 0} up · ${data.feedback?.not_helpful ?? 0} down`}
+            />
           </div>
 
           <section className="card">

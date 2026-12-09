@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="", validation_alias="GEMINI_API_KEY")
     gemini_model: str = "gemini-2.5-flash-lite"
     llm_timeout_seconds: float = 30.0
+    llm_max_output_tokens: int = 1536
+    llm_max_answer_chars: int = 12000
     llm_cache_ttl_hours: int = 168
     fake_llm_latency_ms: int = 300
     allow_user_api_keys: bool = True

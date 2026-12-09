@@ -1,92 +1,97 @@
 # AI Research Assistant
 
-A Multi-Agent, Multi-Document Retrieval-Augmented Generation (RAG) & SQL Analytics Platform built with React, Vite, FastAPI, LangGraph, ChromaDB, SQLite, Sentence Transformers, and Google Gemini.
+A Multi-Tenant, Multi-Agent Retrieval-Augmented Generation (RAG) & SQL Analytics Platform built with React 19, Vite, FastAPI, LangGraph, PostgreSQL (`pgvector`), Sentence Transformers, and Google Gemini.
 
 ## Overview
 
-AI Research Assistant enables users to upload documents (PDF, DOCX, TXT) and structured datasets (CSV, SQLite/DB), perform direct hybrid/semantic/keyword search, run Text-to-SQL or read-only SQL queries, orchestrate multi-agent workflows with LangGraph, and inspect execution traces and grounded citations.
+AI Research Assistant lets guests and registered users upload documents (`PDF`, `DOCX`, `TXT`) and structured datasets (`CSV`, `SQLite`), run hybrid semantic + full-text search, query their data with a read-only Text-to-SQL sandbox, stream multi-agent answers over Server-Sent Events (SSE), and inspect execution traces and grounded citations.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system architecture and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the free-tier production setup (Hugging Face Spaces + Neon Postgres + Cloudflare Pages).
 
 ---
 
 ## Features
 
 ### LangGraph Multi-Agent Workflow
-* **Planner Agent**: Rewrites follow-up queries, routes between RAG, SQL, Comparison, and Web tools, and builds an explicit execution plan.
-* **RAG Retriever Agent**: Hybrid semantic + keyword retrieval with partitioned cross-document balancing.
-* **SQL Analyst Agent**: Read-only Text-to-SQL with automatic syntax self-correction over uploaded datasets & app metrics.
-* **Web Researcher Agent**: Optional DuckDuckGo web search fallback/augmentation (`ddgs`).
-* **Synthesizer & Verifier Agents**: Grounded citation synthesis plus automatic retry loop when local context is insufficient and Web Search is enabled.
+* **Planner Agent**: Rewrites follow-up questions into standalone queries, detects comparison/SQL intent, and routes across retrieval, SQL, and web tools.
+* **RAG Retriever Agent**: Tenant-scoped hybrid search (`pgvector` cosine similarity + Postgres `tsvector` GIN full-text search) with optional cross-encoder reranking (`ms-marco-MiniLM-L-6-v2`).
+* **SQL Analyst Agent**: Read-only Text-to-SQL (`mode=ro`, single `SELECT`/`WITH` validation, 100-row cap, 3s timeout) with automatic self-correction against per-tenant SQLite workspaces.
+* **Web Researcher Agent**: Optional DuckDuckGo (`ddgs`) fallback when local evidence is insufficient.
+* **Synthesizer & Verifier Agents**: Streams cited answers token-by-token via SSE and retries via web search once if local evidence is weak.
 
-### Knowledge-Base Search & SQL Explorer
-* Dedicated **Search** tab with `Hybrid`, `Semantic`, and `Keyword` modes, document filters, similarity threshold slider, matched term highlights, and optional live web results.
-* Dedicated **SQL Explorer** tab with schema browser (`documents`, `sessions`, `messages`, `agent_runs`, and `ds_*` datasets), Text-to-SQL generator, read-only SQL editor, and CSV export.
-* Persistent **SQLite Sessions** (`./data/assistant.db`) saving chat history, agent traces, and latency telemetry.
-
-### Web UI (React + CSS + Dark/Light Theme)
-* 6-tab workspace: **Documents**, **Search**, **Research Assistant**, **SQL Explorer**, **RAG Analytics**, and **Cross-Document Analysis**.
-* Resizable sidebar with session switcher, live health status, and persistent Dark/Light theme toggle.
+### Workspace UI (React 19 + TypeScript + Vite)
+* **Landing & About**: Public showcase with live server health indicator, offline interactive preview, workflow diagram, benchmarks, and FAQ.
+* **Chat & Inspector**: Multi-turn sessions with streaming agent chips, inline `[1]` citation links, answer feedback, Markdown export, and a live Inspector showing per-agent latency, rewritten queries, retrieved chunks, and SQL.
+* **Knowledge**: Upload and preview documents/datasets with duplicate detection and per-tenant limits.
+* **Explore (Search & SQL)**: Direct `Hybrid` / `Semantic` / `Keyword` search with highlighted term matches and score breakdowns, plus a schema browser and read-only SQL editor.
+* **Insights**: Workspace query volume and per-agent latency analytics.
+* **Auth & Quotas**: Guest sessions (`72h` TTL, upgradeable to registered accounts), rotating refresh tokens, Postgres-backed rate/quota counters, and optional browser-tab-only BYO Gemini API key (`X-Gemini-Api-Key`).
 
 ---
 
 ## Tech Stack
 
-* **Frontend**: React 19, Vite, CSS3 (`data-theme` dark/light variables), `react-markdown` + `remark-gfm`, `lucide-react`
-* **Backend**: FastAPI, Uvicorn, LangGraph, SQLite3, Pandas, `ddgs`
-* **RAG & AI**: ChromaDB, Sentence Transformers (`all-MiniLM-L6-v2`), LangChain Text Splitters, Google Gemini (`gemini-2.5-flash-lite`)
+* **Frontend**: React 19, TypeScript, Vite, `react-markdown` + `remark-gfm`, `lucide-react`, Vitest, Playwright
+* **Backend**: FastAPI, Uvicorn, Pydantic Settings, SQLAlchemy 2, Alembic, LangGraph, Pandas, `ddgs`
+* **Database & Vectors**: PostgreSQL 16 + `pgvector` + `tsvector` (plus isolated per-tenant SQLite sandboxes)
+* **AI & Retrieval**: `sentence-transformers` (`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`), Google Gemini (`gemini-2.5-flash-lite`) with offline `LLM_PROVIDER=fake` mode
+* **Observability**: JSON structured logging (`X-Request-ID`), Prometheus `/metrics`, Sentry, Langfuse
 
 ---
 
 ## Local Setup & Run
 
-### 1. Backend & Python Environment
+### Option 1: Docker Compose (Recommended)
 ```bash
-cd ai-research-assistant-rag
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-Copy `.env.example` to `.env` and set your Gemini API key:
-```env
-GEMINI_API_KEY=your_gemini_api_key_here
-SQLITE_DB_PATH=./data/assistant.db
-```
-
-### 2. Build Frontend & Run Single Server
-```bash
-cd frontend
-npm install
-npm run build
-cd ..
-uvicorn api:app --host 0.0.0.0 --port 8000
-```
-Open `http://localhost:8000`.
-
-### 3. Development Mode (Hot Reload)
-```bash
-# Terminal 1 — FastAPI backend
-uvicorn api:app --reload --port 8000
-
-# Terminal 2 — Vite React frontend
-cd frontend
-npm run dev
-```
-Open `http://localhost:5173`.
-
----
-
-## Tests & Evaluation
-
-```bash
-pytest -v
-python -m eval.evaluate
-```
-
----
-
-## Docker Deployment
-
-```bash
+cp .env.example .env   # add GEMINI_API_KEY (or set LLM_PROVIDER=fake for offline mode)
 docker compose up --build
 ```
-Open `http://localhost:8000`.
+Open `http://localhost:7860` (API docs at `http://localhost:7860/api/docs`).
+
+### Option 2: Local Python + Node Development
+
+1. **Start PostgreSQL (`pgvector`):**
+   ```bash
+   docker compose up -d db
+   ```
+2. **Backend environment, migrations, and demo seed:**
+   ```bash
+   python -m venv .venv
+   # Windows: .venv\Scripts\activate   |   Linux/macOS: source .venv/bin/activate
+   pip install -r requirements-dev.txt
+   cp .env.example .env
+   alembic upgrade head
+   python -m src.cli seed
+   ```
+3. **Run backend + frontend:**
+   ```bash
+   # Single-server mode (after `cd frontend && npm ci && npm run build`):
+   uvicorn api:app --host 0.0.0.0 --port 7860
+
+   # Or hot-reload dev mode (Terminal 1 + Terminal 2):
+   uvicorn api:app --reload --port 7860
+   cd frontend && npm install && npm run dev   # http://localhost:5173 proxies /api -> :7860
+   ```
+
+---
+
+## Tests, Linting & Evaluation
+
+```bash
+# Ensure test database exists:
+docker compose exec db psql -U ara -d ara -c "CREATE DATABASE ara_test;"
+
+# Backend lint, typecheck, migrations, tests & retrieval quality gate:
+ruff check src tests api.py eval loadtest
+ruff format --check src tests api.py eval loadtest
+mypy
+pytest --cov --cov-report=term --cov-fail-under=80
+python -m eval.evaluate --min-hit-at-5 0.9 --min-mrr 0.85
+
+# Frontend checks:
+cd frontend
+npm run typecheck
+npm test
+npm run build
+npm run e2e   # against running server on http://127.0.0.1:7860
+```

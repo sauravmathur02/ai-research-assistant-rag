@@ -8,11 +8,11 @@ import time
 os.environ.setdefault("LLM_PROVIDER", "fake")
 os.environ.setdefault("FAKE_LLM_LATENCY_MS", "0")
 
-from src.agents import run_multi_agent_query  # noqa: E402
-from src.db import session_scope  # noqa: E402
-from src.embedding import warm_up  # noqa: E402
-from src.models import User  # noqa: E402
-from src.workspace import ensure_template_workspace, seed_workspace_from_template  # noqa: E402
+from src.agents import run_multi_agent_query
+from src.db import session_scope
+from src.embedding import warm_up
+from src.models import User
+from src.workspace import ensure_template_workspace, seed_workspace_from_template
 
 
 def main() -> None:

@@ -1,5 +1,5 @@
 import { memo, useState } from 'react';
-import { AlertTriangle, Check, Copy, Microscope } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Microscope, Pencil, RotateCcw, ThumbsDown, ThumbsUp } from 'lucide-react';
 import MarkdownView from '../../components/MarkdownView';
 import { formatMs } from '../../ui/primitives';
 import { numberCitations, plainAnswer } from './citations';
@@ -42,16 +42,22 @@ export const LiveMessage = memo(function LiveMessage({ live }) {
   );
 });
 
-export default memo(function MessageItem({ message, selected, onSelect, onCite }) {
+export default memo(function MessageItem({ message, selected, isLast, busy, onSelect, onCite, onRate, onRegenerate, onEdit }) {
   const total = (message.retrieval_time + message.generation_time) * 1000;
+  const canRate = typeof message.id === 'number';
   return (
     <article className="turn">
-      <div className="q-bubble">{message.question}</div>
+      <div className="q-row">
+        <button type="button" className="msg-act q-edit" onClick={() => onEdit(message)} disabled={busy} aria-label="Edit and resend this question">
+          <Pencil size={12} />
+        </button>
+        <div className="q-bubble">{message.question}</div>
+      </div>
       <div className={`a-block ${selected ? 'selected' : ''}`}>
         {message.stats?.fallback_used && (
           <div className="notice">
-            <AlertTriangle size={14} /> The language model was unavailable, so this answer lists the most relevant
-            passages instead.
+            <AlertTriangle size={14} /> The language model was unavailable, so this answer lists the most relevant passages
+            instead.
           </div>
         )}
         <MarkdownView content={numberCitations(message.answer, message.sources)} onCite={(n) => onCite(message.id, n)} />
@@ -60,7 +66,22 @@ export default memo(function MessageItem({ message, selected, onSelect, onCite }
           {message.sources.length > 0 && <span>{message.sources.length} sources</span>}
           {message.stats?.comparison_mode && <span className="badge badge-sql">compare</span>}
           <span className="spacer" />
+          {canRate && (
+            <span className="rate" role="group" aria-label="Was this answer helpful?">
+              <button type="button" className={`msg-act ${message.feedback === 1 ? 'on' : ''}`} aria-pressed={message.feedback === 1} aria-label="Helpful" onClick={() => onRate(message, 1)}>
+                <ThumbsUp size={13} />
+              </button>
+              <button type="button" className={`msg-act ${message.feedback === -1 ? 'on bad' : ''}`} aria-pressed={message.feedback === -1} aria-label="Not helpful" onClick={() => onRate(message, -1)}>
+                <ThumbsDown size={13} />
+              </button>
+            </span>
+          )}
           <CopyButton text={plainAnswer(message.answer)} />
+          {isLast && (
+            <button type="button" className="msg-act" onClick={() => onRegenerate(message)} disabled={busy}>
+              <RotateCcw size={13} /> Regenerate
+            </button>
+          )}
           <button type="button" className="msg-act" onClick={() => onSelect(message.id)}>
             <Microscope size={13} /> Inspect
           </button>

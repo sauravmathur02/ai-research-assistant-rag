@@ -1,7 +1,7 @@
 import { Database, Search } from 'lucide-react';
 import { navigate } from '../../app/routes';
-import SearchTab from '../../components/SearchTab';
-import SqlTab from '../../components/SqlTab';
+import SearchPanel from './SearchPanel';
+import SqlPanel from './SqlPanel';
 import { useWorkspace } from '../../state/WorkspaceContext';
 import { PageHeader, SegmentedTabs } from '../../ui/primitives';
 
@@ -25,7 +25,7 @@ export default function ExplorePage({ tab = 'search' }) {
         subtitle={SUBTITLES[active]}
         actions={<SegmentedTabs tabs={TABS} value={active} onChange={(id) => navigate(`/app/explore/${id}`)} label="Explore tools" />}
       />
-      {active === 'search' ? <SearchTab documents={ws.documents} /> : <SqlTab onDatasetDeleted={ws.refresh} />}
+      {active === 'search' ? <SearchPanel documents={ws.documents} /> : <SqlPanel />}
     </div>
   );
 }

@@ -37,7 +37,7 @@ const Composer = forwardRef(function Composer({ running, onSend, onStop, initial
 
   return (
     <div className="composer">
-      <div className="composer-box">
+      <div className="composer-box" data-tour="composer">
         <textarea
           ref={inputRef}
           rows={1}

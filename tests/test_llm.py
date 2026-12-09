@@ -112,3 +112,19 @@ def test_query_routing_parses_names_and_all(monkeypatch):
         llm, "generate_text", lambda p, purpose="generic", use_cache=True: '"resume.pdf", all_hands.txt, unknown.txt'
     )
     assert llm.analyze_query_routing("my resume and the all hands", docs) == ["resume.pdf", "all_hands.txt"]
+
+
+def test_runaway_stream_is_cut_and_not_cached(gemini, monkeypatch):
+    padding = ["| " + "-" * 40 + " "] * 200
+    monkeypatch.setattr(llm, "_stream_provider", lambda p, purpose: iter(["| A | B |\n", *padding]))
+    out = "".join(llm.stream_text("table prompt"))
+    assert len(out) < 3000
+    assert llm._cache_get(llm._cache_key("table prompt")) is None
+
+
+def test_long_answers_are_capped(gemini, monkeypatch):
+    monkeypatch.setenv("LLM_MAX_ANSWER_CHARS", "50")
+    get_settings.cache_clear()
+    monkeypatch.setattr(llm, "_call_provider", lambda p, purpose: "word " * 100)
+    assert len(llm.generate_text("cap prompt", use_cache=False)) == 50
+    assert not llm.looks_degenerate("normal prose " * 200)

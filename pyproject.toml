@@ -40,6 +40,7 @@ no_implicit_optional = true
 files = ["src"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra"
 filterwarnings = [

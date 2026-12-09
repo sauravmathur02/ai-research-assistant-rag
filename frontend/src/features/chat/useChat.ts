@@ -1,9 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { createSession, fetchSession, queryAssistant, streamQuery } from '../../api/client';
+import { ApiError, createSession, fetchSession, queryAssistant, sendFeedback, streamQuery } from '../../api/client';
+import type { AgentStep, ChatMessage, SendOptions } from '../../types';
 
-function toMessage(m, fallbackId) {
+export interface LiveAnswer {
+  question: string;
+  text: string;
+  steps: AgentStep[];
+}
+
+export interface Blocked {
+  kind: string;
+  message: string;
+  question: string;
+  options: SendOptions;
+}
+
+type ErrorHandler = (err: unknown, title?: string) => void;
+
+export function toMessage(m: Record<string, any>, fallbackId?: string): ChatMessage {
   return {
-    id: m.id ?? m.message_id ?? fallbackId,
+    id: m.id ?? m.message_id ?? fallbackId ?? `local-${Date.now()}`,
     question: m.question,
     answer: m.answer || '',
     sources: m.sources || [],
@@ -16,22 +32,34 @@ function toMessage(m, fallbackId) {
     retrieval_time: m.retrieval_time || 0,
     generation_time: m.generation_time || 0,
     created_at: m.created_at || new Date().toISOString(),
+    feedback: m.feedback ?? null,
   };
 }
 
 /**
  * Chat state for one session.
  * phase: 'loading' (fetching history) | 'idle' | 'running' (answer in flight)
- * live:  { question, text, steps } while running, built from SSE step/token events
+ * live:  question, streamed text and completed agent steps while running
  */
-export function useChat({ sessionId, onSessionCreated, onTurnDone, onError }) {
-  const [messages, setMessages] = useState([]);
-  const [phase, setPhase] = useState('idle');
-  const [live, setLive] = useState(null);
-  const [blocked, setBlocked] = useState(null); // { kind, message, retry } when a quota is hit
-  const [selectedId, setSelectedId] = useState(null);
-  const createdHere = useRef(null);
-  const abortRef = useRef(null);
+export function useChat({
+  sessionId,
+  onSessionCreated,
+  onTurnDone,
+  onError,
+}: {
+  sessionId: string | null;
+  onSessionCreated?: (id: string) => void;
+  onTurnDone?: () => void;
+  onError?: ErrorHandler;
+}) {
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [phase, setPhase] = useState<'loading' | 'idle' | 'running'>('idle');
+  const [live, setLive] = useState<LiveAnswer | null>(null);
+  const [blocked, setBlocked] = useState<Blocked | null>(null);
+  const [selectedId, setSelectedId] = useState<ChatMessage['id'] | null>(null);
+  const lastOptions = useRef<SendOptions>({});
+  const createdHere = useRef<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!sessionId) {
@@ -60,8 +88,10 @@ export function useChat({ sessionId, onSessionCreated, onTurnDone, onError }) {
   }, [sessionId, onError]);
 
   const send = useCallback(
-    async (question, { compare = false, web = false, singlePass = false } = {}) => {
+    async (question: string, options: SendOptions = {}): Promise<boolean> => {
       if (phase === 'running') return false;
+      const { compare = false, web = false, singlePass = false } = options;
+      lastOptions.current = options;
       setBlocked(null);
       setPhase('running');
       setLive({ question, text: '', steps: [] });
@@ -95,14 +125,14 @@ export function useChat({ sessionId, onSessionCreated, onTurnDone, onError }) {
             onReplace: (t) => setLive((l) => l && { ...l, text: t }),
           });
         }
-        const msg = toMessage({ ...res, question }, `local-${Date.now()}`);
+        const msg = toMessage({ ...res, question });
         setMessages((prev) => [...prev, msg]);
         setSelectedId(msg.id);
         return true;
       } catch (err) {
-        if (err?.name === 'AbortError') return false;
-        if (err?.status === 429) {
-          setBlocked({ kind: err.body?.kind || 'rate', message: err.message, question, options: { compare, web, singlePass } });
+        if ((err as Error)?.name === 'AbortError') return false;
+        if (err instanceof ApiError && err.status === 429) {
+          setBlocked({ kind: err.kind || 'llm_quota', message: err.message, question, options });
         } else {
           onError?.(err, 'The question could not be answered.');
         }
@@ -117,10 +147,33 @@ export function useChat({ sessionId, onSessionCreated, onTurnDone, onError }) {
     [phase, sessionId, messages, onSessionCreated, onTurnDone, onError],
   );
 
+  /** Ask the same question again (adds a new answer below). */
+  const regenerate = useCallback(
+    (message: ChatMessage) => send(message.question, { ...lastOptions.current, compare: Boolean(message.stats?.comparison_mode) }),
+    [send],
+  );
+
+  /** Optimistically record 👍/👎; clicking the active value clears it. */
+  const rate = useCallback(
+    async (message: ChatMessage, value: 1 | -1) => {
+      if (typeof message.id !== 'number') return;
+      const next = message.feedback === value ? null : value;
+      const patch = (fb: ChatMessage['feedback']) =>
+        setMessages((prev) => prev.map((m) => (m.id === message.id ? { ...m, feedback: fb } : m)));
+      patch(next);
+      try {
+        await sendFeedback(message.id, next ?? 0);
+      } catch (err) {
+        patch(message.feedback);
+        onError?.(err, 'Could not save feedback.');
+      }
+    },
+    [onError],
+  );
+
   const stop = useCallback(() => abortRef.current?.abort(), []);
   const clearBlocked = useCallback(() => setBlocked(null), []);
-
   const selected = messages.find((m) => m.id === selectedId) || messages.at(-1) || null;
 
-  return { messages, phase, live, blocked, clearBlocked, selected, setSelectedId, send, stop };
+  return { messages, phase, live, blocked, clearBlocked, selected, setSelectedId, send, regenerate, rate, stop };
 }

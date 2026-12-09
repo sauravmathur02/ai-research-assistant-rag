@@ -21,6 +21,10 @@ frontend/node_modules/
 frontend/dist/
 eval/results/latest.json
 .coverage
+.coverage.*
 coverage.xml
 loadtest/results/
 .claude/
+*.log
+frontend/test-results/
+playwright-report/

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { deleteSession, fetchDocuments, fetchMe, fetchSessions } from '../api/client';
+import { deleteSession, fetchDocuments, fetchMe, fetchSessions, renameSession as apiRenameSession } from '../api/client';
 import { useToast } from './ToastContext';
 
 const WorkspaceContext = createContext(null);
@@ -71,9 +71,23 @@ export function WorkspaceProvider({ children }) {
     [data.sessions, activeSessionId, setActiveSessionId, toast],
   );
 
+  const renameSession = useCallback(
+    async (id, title) => {
+      const previous = data.sessions;
+      setData((d) => ({ ...d, sessions: d.sessions.map((s) => (s.id === id ? { ...s, title } : s)) }));
+      try {
+        await apiRenameSession(id, title);
+      } catch (err) {
+        setData((d) => ({ ...d, sessions: previous }));
+        toast.error(err, 'Could not rename the chat.');
+      }
+    },
+    [data.sessions, toast],
+  );
+
   const value = useMemo(
-    () => ({ ...data, activeSessionId, setActiveSessionId, refresh, applyDocuments, removeSession, draft, setDraft }),
-    [data, activeSessionId, setActiveSessionId, refresh, applyDocuments, removeSession, draft],
+    () => ({ ...data, activeSessionId, setActiveSessionId, refresh, applyDocuments, removeSession, renameSession, draft, setDraft }),
+    [data, activeSessionId, setActiveSessionId, refresh, applyDocuments, removeSession, renameSession, draft],
   );
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;

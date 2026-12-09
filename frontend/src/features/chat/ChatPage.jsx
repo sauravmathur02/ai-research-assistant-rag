@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BookOpen, Lightbulb, Microscope, Plus } from 'lucide-react';
+import { BookOpen, Download, Lightbulb, Microscope, Plus } from 'lucide-react';
 import { href } from '../../app/routes';
 import { useToast } from '../../state/ToastContext';
 import { useWorkspace } from '../../state/WorkspaceContext';
@@ -8,6 +8,7 @@ import Composer from './Composer';
 import Inspector from './Inspector';
 import MessageItem, { LiveMessage } from './MessageItem';
 import QuotaCard from './QuotaCard';
+import { chatToMarkdown } from './citations';
 import { buildSuggestions } from './suggestions';
 import { useChat } from './useChat';
 
@@ -76,6 +77,16 @@ export default function ChatPage() {
   const suggestions = buildSuggestions(ws.documents, ws.datasets);
   const session = ws.sessions.find((s) => s.id === ws.activeSessionId);
 
+  function exportChat() {
+    const md = chatToMarkdown(session?.title, chat.messages);
+    const url = URL.createObjectURL(new Blob([md], { type: 'text/markdown;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   let body;
   if (!ws.loaded || chat.phase === 'loading') {
     body = (
@@ -120,8 +131,22 @@ export default function ChatPage() {
   } else {
     body = (
       <div className="turns">
-        {chat.messages.map((m) => (
-          <MessageItem key={m.id} message={m} selected={!chat.live && chat.selected?.id === m.id} onSelect={select} onCite={cite} />
+        {chat.messages.map((m, i) => (
+          <MessageItem
+            key={m.id}
+            message={m}
+            selected={!chat.live && chat.selected?.id === m.id}
+            isLast={i === chat.messages.length - 1}
+            busy={running}
+            onSelect={select}
+            onCite={cite}
+            onRate={chat.rate}
+            onRegenerate={chat.regenerate}
+            onEdit={(msg) => {
+              composerRef.current?.setText(msg.question);
+              composerRef.current?.focus();
+            }}
+          />
         ))}
         {chat.live && <LiveMessage live={chat.live} />}
       </div>
@@ -136,9 +161,16 @@ export default function ChatPage() {
             <h1>{session?.title || 'New chat'}</h1>
             <span className="muted small">Multi-agent research · answers stream as they are written</span>
           </div>
-          <button type="button" className="btn btn-secondary btn-sm inspector-toggle" onClick={() => setInspectorOpen(true)}>
-            <Microscope size={14} /> Inspector
-          </button>
+          <div className="row">
+            {chat.messages.length > 0 && (
+              <button type="button" className="btn btn-secondary btn-sm" onClick={exportChat} title="Download this chat as Markdown">
+                <Download size={14} /> Export
+              </button>
+            )}
+            <button type="button" className="btn btn-secondary btn-sm inspector-toggle" data-tour="inspector-toggle" onClick={() => setInspectorOpen(true)}>
+              <Microscope size={14} /> Inspector
+            </button>
+          </div>
         </header>
 
         <div className="chat-scroll">
@@ -157,7 +189,7 @@ export default function ChatPage() {
         )}
       </section>
 
-      <aside className={`inspector ${inspectorOpen ? 'open' : ''}`} aria-label="Answer inspector">
+      <aside className={`inspector ${inspectorOpen ? 'open' : ''}`} aria-label="Answer inspector" data-tour="inspector">
         <Inspector message={chat.selected} live={chat.live} activeCite={activeCite} onClose={() => setInspectorOpen(false)} />
       </aside>
       {inspectorOpen && <div className="sheet-backdrop" onClick={() => setInspectorOpen(false)} aria-hidden="true" />}

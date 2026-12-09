@@ -9,7 +9,6 @@ import {
   MessageSquare,
   Moon,
   MoreHorizontal,
-  Plus,
   Sun,
   Trash2,
   X,
@@ -19,6 +18,8 @@ import { useTheme } from '../hooks/useTheme';
 import { useAuth } from '../state/AuthContext';
 import { useToast } from '../state/ToastContext';
 import { useWorkspace } from '../state/WorkspaceContext';
+import ChatList from '../features/chat/ChatList';
+import Tour from '../features/tour/Tour';
 import { Logo } from '../ui/primitives';
 import { href, navigate } from './routes';
 
@@ -126,51 +127,6 @@ function AccountPanel() {
   );
 }
 
-function ChatList({ onPick }) {
-  const ws = useWorkspace();
-  return (
-    <div className="chats">
-      <div className="chats-head">
-        <span>Chats</span>
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label="New chat"
-          title="New chat"
-          onClick={() => {
-            ws.setActiveSessionId(null);
-            navigate('/app/chat');
-            onPick();
-          }}
-        >
-          <Plus size={15} />
-        </button>
-      </div>
-      {ws.sessions.length === 0 && <div className="muted small chats-empty">Your chats will appear here.</div>}
-      <ul>
-        {ws.sessions.map((s) => (
-          <li key={s.id} className={s.id === ws.activeSessionId ? 'active' : ''}>
-            <button
-              type="button"
-              className="chat-link"
-              onClick={() => {
-                ws.setActiveSessionId(s.id);
-                navigate('/app/chat');
-                onPick();
-              }}
-            >
-              {s.title}
-            </button>
-            <button type="button" className="icon-btn chat-del" aria-label={`Delete chat ${s.title}`} onClick={() => ws.removeSession(s.id)}>
-              <X size={13} />
-            </button>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 export default function AppShell({ section, children }) {
   const { user, openAuth } = useAuth();
   const ws = useWorkspace();
@@ -194,7 +150,13 @@ export default function AppShell({ section, children }) {
         </div>
         <nav className="nav-links" aria-label="Sections">
           {NAV.map((n) => (
-            <a key={n.id} href={href(`/app/${n.id}`)} className={section === n.id ? 'active' : ''} aria-current={section === n.id ? 'page' : undefined}>
+            <a
+              key={n.id}
+              href={href(`/app/${n.id}`)}
+              className={section === n.id ? 'active' : ''}
+              aria-current={section === n.id ? 'page' : undefined}
+              data-tour={n.id === 'explore' ? 'explore' : undefined}
+            >
               <n.icon size={16} />
               <span>{n.label}</span>
               {n.id === 'knowledge' && ws.loaded && <span className="count">{ws.documents.length + ws.datasets.length}</span>}
@@ -225,11 +187,12 @@ export default function AppShell({ section, children }) {
           </div>
         )}
         <main className="shell-content">{children}</main>
+        {section === 'chat' && <Tour />}
       </div>
 
       <nav className="bottom-nav" aria-label="Sections">
         {NAV.map((n) => (
-          <a key={n.id} href={href(`/app/${n.id}`)} className={section === n.id ? 'active' : ''}>
+          <a key={n.id} href={href(`/app/${n.id}`)} className={section === n.id ? 'active' : ''} data-tour={n.id === 'explore' ? 'explore' : undefined}>
             <n.icon size={18} />
             <span>{n.label}</span>
           </a>

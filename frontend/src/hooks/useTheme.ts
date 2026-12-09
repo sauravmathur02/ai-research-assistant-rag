@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 
+type Theme = 'dark' | 'light';
 const KEY = 'rag_theme';
 
-export function useTheme() {
-  const [theme, setTheme] = useState(() => document.documentElement.getAttribute('data-theme') || 'dark');
+export function useTheme(): [Theme, () => void] {
+  const [theme, setTheme] = useState<Theme>(
+    () => (document.documentElement.getAttribute('data-theme') as Theme | null) || 'dark',
+  );
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem(KEY, theme);

@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, FileText, Microscope, X } from 'lucide-react';
 import SqlTable from '../../components/SqlTable';
 import { getSimilarityClass } from '../../components/fileMeta';
+import Highlight from '../../ui/Highlight';
 import { EmptyState, formatMs } from '../../ui/primitives';
+import { queryTerms } from './citations';
 import AgentTimeline from './AgentTimeline';
 import { stageLabel } from './suggestions';
 
@@ -18,7 +20,7 @@ function Section({ title, children, aside }) {
   );
 }
 
-function SourceItem({ n, source, active }) {
+function SourceItem({ n, source, active, terms }) {
   const ref = useRef(null);
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -92,6 +94,7 @@ export default function Inspector({ message, live, activeCite, onClose }) {
   const total = (message.retrieval_time + message.generation_time) * 1000;
   const stats = message.stats || {};
   const rewritten = message.standalone_query && message.standalone_query.trim() !== message.question.trim();
+  const terms = queryTerms(` `);
 
   return (
     <div className="insp">
